@@ -36,6 +36,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -47,6 +48,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,11 +80,13 @@ import com.yourname.subtap.engine.AudioCaptureState
 import com.yourname.subtap.engine.LiveSubtitleController
 import com.yourname.subtap.engine.ModelStatus
 import com.yourname.subtap.engine.OfflineEnViTranslator
-import java.util.Locale
+import com.yourname.subtap.engine.SpeechEvent
+import com.yourname.subtap.engine.VoskModelManager
+import com.yourname.subtap.engine.VoskModelState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 
-/** Cấu trúc một mục từ — Chặng sau sẽ nạp từ cơ sở dữ liệu SQLite đầy đủ. */
 data class WordEntry(
     val word: String,
     val ipa: String,
@@ -98,6 +103,18 @@ private data class StyledWordToken(
     val token: WordToken,
     val isLiveTail: Boolean
 )
+
+private data class TranscriptHistoryItem(
+    val id: Long,
+    val english: String,
+    val vietnamese: String
+)
+
+private enum class DisplayMode {
+    STATIC,
+    SIMULATION,
+    REAL_LIVE
+}
 
 private val demoDictionary = mapOf(
     "i" to WordEntry("I", "/aɪ/", "pron.", "tôi, mình"),
@@ -175,6 +192,7 @@ fun TapSubtitleDemoScreen() {
 
     val translator = remember { OfflineEnViTranslator() }
     val modelStatus by translator.modelStatus.collectAsState()
+    val voskState by VoskModelManager.state.collectAsState()
     val captureState by AudioCaptureHub.state.collectAsState()
 
     val controller = remember(scope, translator) {
@@ -186,6 +204,23 @@ fun TapSubtitleDemoScreen() {
     val liveState by controller.uiState.collectAsState()
 
     val wordTranslationCache = remember { mutableStateMapOf<String, String>() }
+    val historyItems = remember { mutableStateListOf<TranscriptHistoryItem>() }
+    var nextHistoryId by remember { mutableLongStateOf(1L) }
+
+    var displayMode by remember { mutableStateOf(DisplayMode.STATIC) }
+    var isSimPlaying by remember { mutableStateOf(false) }
+    var simSentenceIndex by remember { mutableIntStateOf(0) }
+    var simWordIndex by remember { mutableIntStateOf(1) }
+    var simulationRunId by remember { mutableIntStateOf(0) }
+
+    // Bộ chọn file ZIP Vosk dự phòng
+    val zipPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch { VoskModelManager.importFromUri(context, uri) }
+        }
+    }
 
     // Bộ xin quyền thu âm nội bộ (MediaProjection)
     val projectionLauncher = rememberLauncherForActivityResult(
@@ -270,16 +305,52 @@ fun TapSubtitleDemoScreen() {
         onDispose { translator.close() }
     }
 
+    LaunchedEffect(context) {
+        VoskModelManager.refreshStatus(context)
+    }
+
     LaunchedEffect(translator) {
         translator.ensureModelDownloaded()
     }
 
-    // Chế độ xem: false = câu mẫu tĩnh, true = giả lập livestream chạy từng từ
-    var isLiveMode by remember { mutableStateOf(false) }
-    var isLivePlaying by remember { mutableStateOf(false) }
-    var simSentenceIndex by remember { mutableIntStateOf(0) }
-    var simWordIndex by remember { mutableIntStateOf(1) }
-    var simulationRunId by remember { mutableIntStateOf(0) }
+    // Khi bắt đầu thu âm thật -> tự chuyển khung phụ đề sang chế độ trực tiếp
+    LaunchedEffect(captureState.isCapturing) {
+        if (captureState.isCapturing) {
+            isSimPlaying = false
+            displayMode = DisplayMode.REAL_LIVE
+            controller.reset()
+        }
+    }
+
+    // Lắng nghe chữ nhận diện từ Vosk mà không chặn vòng thu bởi lời gọi dịch
+    LaunchedEffect(controller, translator) {
+        AudioCaptureHub.speechEvents.collect { event ->
+            isSimPlaying = false
+            displayMode = DisplayMode.REAL_LIVE
+            when (event) {
+                is SpeechEvent.Partial -> controller.onPartialSpeech(event.text)
+                is SpeechEvent.Final -> {
+                    controller.onFinalSpeech(event.text)
+                    val itemId = nextHistoryId++
+                    historyItems.add(0, TranscriptHistoryItem(itemId, event.text, ""))
+                    if (historyItems.size > 10) {
+                        historyItems.removeAt(historyItems.lastIndex)
+                    }
+                    scope.launch {
+                        if (translator.modelStatus.value is ModelStatus.Ready) {
+                            val vi = translator.translate(event.text)
+                            if (vi.isNotBlank()) {
+                                val idx = historyItems.indexOfFirst { it.id == itemId }
+                                if (idx >= 0) {
+                                    historyItems[idx] = historyItems[idx].copy(vietnamese = vi)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     val staticEnglish = "I can't believe it's already working, really smoothly!"
     var staticVietnamese by remember { mutableStateOf("Tôi không thể tin là nó đã chạy mượt đến vậy!") }
@@ -293,8 +364,9 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    LaunchedEffect(isLiveMode, isLivePlaying, simulationRunId) {
-        if (!isLiveMode || !isLivePlaying) return@LaunchedEffect
+    // Bộ giả lập Live từng từ (khi muốn thử mà chưa mở video ngoài)
+    LaunchedEffect(displayMode, isSimPlaying, simulationRunId) {
+        if (displayMode != DisplayMode.SIMULATION || !isSimPlaying) return@LaunchedEffect
         for (sIdx in simSentenceIndex until demoLiveSentences.size) {
             val sentence = demoLiveSentences[sIdx]
             val words = sentence.split(Regex("\\s+"))
@@ -310,7 +382,7 @@ fun TapSubtitleDemoScreen() {
             simWordIndex = 1
             delay(1200L)
         }
-        isLivePlaying = false
+        isSimPlaying = false
     }
 
     val speakWord: (String) -> Unit = { word ->
@@ -327,12 +399,11 @@ fun TapSubtitleDemoScreen() {
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 28.dp),
-            verticalArrangement = Arrangement.Center,
+                .padding(horizontal = 20.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.3",
+                text = "SubTap v0.4",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -347,36 +418,60 @@ fun TapSubtitleDemoScreen() {
                 }
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Thẻ kiểm tra thu âm thanh nội bộ (Chặng 3)
+            // Thẻ 1: Quản lý mô hình nhận diện giọng nói Vosk EN
+            VoskModelCard(
+                state = voskState,
+                onDownload = {
+                    scope.launch { VoskModelManager.downloadAndInstall(context) }
+                },
+                onImportZip = {
+                    zipPickerLauncher.launch(
+                        arrayOf(
+                            "application/zip",
+                            "application/x-zip-compressed",
+                            "application/octet-stream",
+                            "*/*"
+                        )
+                    )
+                },
+                onDelete = {
+                    scope.launch { VoskModelManager.deleteModel(context) }
+                }
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Thẻ 2: Thu âm nội bộ + trạng thái nhận diện giọng nói
             AudioCaptureTestCard(
                 state = captureState,
+                isVoskReady = voskState is VoskModelState.Ready,
                 onStart = onStartCaptureClick,
                 onStop = { AudioCaptureService.stop(context) }
             )
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             Text(
-                text = if (isLiveMode) {
-                    "Chế độ giả lập Live: chạm từ bất kỳ để giữ câu & xem nghĩa"
-                } else {
-                    "Chạm vào bất kỳ từ tiếng Anh nào để dịch & nghe phát âm"
+                text = when (displayMode) {
+                    DisplayMode.REAL_LIVE -> "Phụ đề trực tiếp từ âm thanh máy (chạm từ để tra nghĩa)"
+                    DisplayMode.SIMULATION -> "Chế độ giả lập Live: chạm từ bất kỳ để giữ câu & xem nghĩa"
+                    DisplayMode.STATIC -> "Chạm vào bất kỳ từ tiếng Anh nào để dịch & nghe phát âm"
                 },
                 color = Color(0xFF9AA4B2),
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            if (isLiveMode && liveState.previousLine != null) {
+            if (displayMode != DisplayMode.STATIC && liveState.previousLine != null) {
                 val prev = liveState.previousLine!!
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
@@ -397,10 +492,37 @@ fun TapSubtitleDemoScreen() {
                 Spacer(modifier = Modifier.height(6.dp))
             }
 
-            if (isLiveMode) {
+            if (displayMode == DisplayMode.STATIC) {
+                InteractiveSubtitleBox(
+                    utteranceId = 0L,
+                    stableEnglish = staticEnglish,
+                    liveTailEnglish = "",
+                    vietnameseTranslation = staticVietnamese,
+                    isVietnameseDraft = false,
+                    isFrozen = false,
+                    isTtsReady = isTtsReady,
+                    modelStatus = modelStatus,
+                    wordTranslationCache = wordTranslationCache,
+                    translateWord = { translator.translate(it) },
+                    onSpeakWord = speakWord,
+                    onLookupStart = {},
+                    onLookupEnd = {}
+                )
+            } else {
                 val displayedVi = when {
                     liveState.vietnameseDraft.isNotBlank() -> liveState.vietnameseDraft
-                    liveState.fullEnglishText.isBlank() -> "Bấm \"Phát live\" để chạy phụ đề từng từ..."
+                    liveState.fullEnglishText.isBlank() && displayMode == DisplayMode.REAL_LIVE -> {
+                        if (captureState.isCapturing) {
+                            if (voskState is VoskModelState.Ready) {
+                                "Đang lắng nghe giọng nói tiếng Anh..."
+                            } else {
+                                "Hãy tải mô hình Vosk EN ở trên để hiện chữ tự động."
+                            }
+                        } else {
+                            "Chưa có câu nào được ghi nhận trong phiên vừa rồi."
+                        }
+                    }
+                    liveState.fullEnglishText.isBlank() -> "Bấm \"Phát\" để chạy giả lập từng từ..."
                     modelStatus is ModelStatus.Downloading -> "Đang tải gói dịch Anh–Việt..."
                     modelStatus is ModelStatus.Ready -> "Đang dịch..."
                     else -> "Cần tải gói dịch Anh–Việt để dịch tự động."
@@ -420,95 +542,250 @@ fun TapSubtitleDemoScreen() {
                     onLookupStart = { controller.freezeForWordLookup() },
                     onLookupEnd = { controller.resumeLive() }
                 )
-            } else {
-                InteractiveSubtitleBox(
-                    utteranceId = 0L,
-                    stableEnglish = staticEnglish,
-                    liveTailEnglish = "",
-                    vietnameseTranslation = staticVietnamese,
-                    isVietnameseDraft = false,
-                    isFrozen = false,
-                    isTtsReady = isTtsReady,
-                    modelStatus = modelStatus,
-                    wordTranslationCache = wordTranslationCache,
-                    translateWord = { translator.translate(it) },
-                    onSpeakWord = speakWord,
-                    onLookupStart = {},
-                    onLookupEnd = {}
-                )
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // Hàng nút chuyển chế độ thử nghiệm
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (!isLiveMode) {
-                    Button(
-                        onClick = {
-                            isLiveMode = true
-                            simSentenceIndex = 0
-                            simWordIndex = 1
-                            controller.reset()
-                            simulationRunId++
-                            isLivePlaying = true
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFFFE066),
-                            contentColor = Color(0xFF10131A)
-                        )
-                    ) {
-                        Text("▶ Thử chạy Live", fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
-                    Button(
-                        onClick = {
-                            if (simSentenceIndex >= demoLiveSentences.size) {
+                when (displayMode) {
+                    DisplayMode.STATIC -> {
+                        OutlinedButton(
+                            onClick = {
+                                displayMode = DisplayMode.SIMULATION
                                 simSentenceIndex = 0
                                 simWordIndex = 1
                                 controller.reset()
                                 simulationRunId++
-                                isLivePlaying = true
-                            } else {
-                                isLivePlaying = !isLivePlaying
+                                isSimPlaying = true
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFFFE066),
-                            contentColor = Color(0xFF10131A)
+                        ) {
+                            Text("▶ Thử giả lập", color = Color.White)
+                        }
+                    }
+                    DisplayMode.SIMULATION -> {
+                        Button(
+                            onClick = {
+                                if (simSentenceIndex >= demoLiveSentences.size) {
+                                    simSentenceIndex = 0
+                                    simWordIndex = 1
+                                    controller.reset()
+                                    simulationRunId++
+                                    isSimPlaying = true
+                                } else {
+                                    isSimPlaying = !isSimPlaying
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFFFE066),
+                                contentColor = Color(0xFF10131A)
+                            )
+                        ) {
+                            Text(
+                                text = when {
+                                    isSimPlaying -> "⏸ Tạm dừng"
+                                    simSentenceIndex >= demoLiveSentences.size -> "↻ Phát lại"
+                                    else -> "▶ Tiếp tục"
+                                },
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                simSentenceIndex = 0
+                                simWordIndex = 1
+                                controller.reset()
+                                simulationRunId++
+                                isSimPlaying = true
+                            }
+                        ) {
+                            Text("↻ Lại", color = Color.White)
+                        }
+                        TextButton(
+                            onClick = {
+                                isSimPlaying = false
+                                controller.resumeLive()
+                                displayMode = DisplayMode.STATIC
+                            }
+                        ) {
+                            Text("Câu mẫu", color = Color(0xFF9AA4B2))
+                        }
+                    }
+                    DisplayMode.REAL_LIVE -> {
+                        if (!captureState.isCapturing) {
+                            OutlinedButton(
+                                onClick = {
+                                    controller.resumeLive()
+                                    displayMode = DisplayMode.STATIC
+                                }
+                            ) {
+                                Text("Về câu mẫu", color = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Lịch sử các câu vừa nhận diện (giúp kiểm tra ngay sau khi quay lại từ app video)
+            if (historyItems.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(22.dp))
+                TranscriptHistoryCard(
+                    items = historyItems,
+                    onClear = { historyItems.clear() }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun VoskModelCard(
+    state: VoskModelState,
+    onDownload: () -> Unit,
+    onImportZip: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val accent = when (state) {
+        is VoskModelState.Ready -> Color(0xFF7BE0A8)
+        is VoskModelState.Error -> Color(0xFFFF9B9B)
+        is VoskModelState.Downloading, is VoskModelState.Extracting -> Color(0xFF9EC5FE)
+        is VoskModelState.NotInstalled -> Color(0xFFFFE066)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
+        border = BorderStroke(1.dp, Color(0xFF2D3548))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Mô hình nghe tiếng Anh (Vosk)",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = when (state) {
+                        is VoskModelState.Ready -> "Sẵn sàng"
+                        is VoskModelState.Downloading -> "Đang tải"
+                        is VoskModelState.Extracting -> "Giải nén"
+                        is VoskModelState.Error -> "Lỗi"
+                        is VoskModelState.NotInstalled -> "Chưa tải"
+                    },
+                    color = accent,
+                    fontSize = 12.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            when (state) {
+                is VoskModelState.NotInstalled -> {
+                    Text(
+                        text = "Cần tải 1 lần (~40 MB) để biến lời nói trong video/livestream thành chữ trực tiếp offline.",
+                        color = Color(0xFFAAB4C4),
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onDownload,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFFFE066),
+                                contentColor = Color(0xFF10131A)
+                            )
+                        ) {
+                            Text("Tải Vosk EN (~40 MB)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        }
+                        OutlinedButton(onClick = onImportZip) {
+                            Text("Chọn ZIP", color = Color.White, fontSize = 13.sp)
+                        }
+                    }
+                }
+                is VoskModelState.Downloading -> {
+                    Text(text = state.label, color = accent, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    if (state.progressPercent != null) {
+                        LinearProgressIndicator(
+                            progress = { state.progressPercent / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = Color(0xFF9EC5FE),
+                            trackColor = Color(0xFF252C3B)
                         )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = Color(0xFF9EC5FE),
+                            trackColor = Color(0xFF252C3B)
+                        )
+                    }
+                }
+                is VoskModelState.Extracting -> {
+                    Text(
+                        text = "Đang giải nén mô hình vào bộ nhớ máy...",
+                        color = accent,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = Color(0xFF9EC5FE),
+                        trackColor = Color(0xFF252C3B)
+                    )
+                }
+                is VoskModelState.Ready -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = when {
-                                isLivePlaying -> "⏸ Tạm dừng"
-                                simSentenceIndex >= demoLiveSentences.size -> "↻ Phát lại"
-                                else -> "▶ Tiếp tục"
-                            },
-                            fontWeight = FontWeight.SemiBold
+                            text = "● Đã cài đặt offline — sẵn sàng nghe trực tiếp",
+                            color = Color(0xFF7BE0A8),
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
                         )
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            simSentenceIndex = 0
-                            simWordIndex = 1
-                            controller.reset()
-                            simulationRunId++
-                            isLivePlaying = true
+                        TextButton(onClick = onDelete) {
+                            Text("Xóa", color = Color(0xFF9AA4B2), fontSize = 12.sp)
                         }
-                    ) {
-                        Text("↻ Lại", color = Color.White)
                     }
-
-                    TextButton(
-                        onClick = {
-                            isLivePlaying = false
-                            controller.resumeLive()
-                            isLiveMode = false
+                }
+                is VoskModelState.Error -> {
+                    Text(text = state.message, color = accent, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onDownload,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFFFE066),
+                                contentColor = Color(0xFF10131A)
+                            )
+                        ) {
+                            Text("Thử tải lại", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         }
-                    ) {
-                        Text("Câu mẫu", color = Color(0xFF9AA4B2))
+                        OutlinedButton(onClick = onImportZip) {
+                            Text("Chọn ZIP", color = Color.White, fontSize = 13.sp)
+                        }
                     }
                 }
             }
@@ -519,6 +796,7 @@ fun TapSubtitleDemoScreen() {
 @Composable
 private fun AudioCaptureTestCard(
     state: AudioCaptureState,
+    isVoskReady: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -566,10 +844,17 @@ private fun AudioCaptureTestCard(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = "Nhận diện: ${state.sttStatus}",
+                color = if (isVoskReady) Color(0xFF9EC5FE) else Color(0xFF8C97AA),
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Thanh đo mức âm lượng trực tiếp (-60 dB .. 0 dB)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -598,20 +883,22 @@ private fun AudioCaptureTestCard(
                     fontSize = 11.sp
                 )
                 Text(
-                    text = "Đỉnh (Peak): ${state.peakDb.toInt()} dB",
+                    text = buildString {
+                        append("Đỉnh: ${state.peakDb.toInt()} dB")
+                        if (state.lastSampleRate > 0) append(" • ${state.lastSampleRate} Hz")
+                    },
                     color = if (state.hasDetectedAudio) Color(0xFF7BE0A8) else Color(0xFF8C97AA),
                     fontSize = 11.sp,
                     fontWeight = if (state.hasDetectedAudio) FontWeight.SemiBold else FontWeight.Normal
                 )
             }
 
-            // 24 vạch lịch sử âm lượng gần nhất (giúp xem lại ngay khi chuyển từ app video về)
             if (state.recentLevels.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(28.dp),
+                        .height(26.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
@@ -622,7 +909,7 @@ private fun AudioCaptureTestCard(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height((lvl * 28f).coerceAtLeast(2f).dp)
+                                .height((lvl * 26f).coerceAtLeast(2f).dp)
                                 .clip(RoundedCornerShape(2.dp))
                                 .background(barColor)
                         )
@@ -640,11 +927,14 @@ private fun AudioCaptureTestCard(
                         contentColor = Color.White
                     )
                 ) {
-                    Text("Bắt đầu thu âm nội bộ", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (isVoskReady) "Bắt đầu nghe & dịch Live" else "Bắt đầu thu thử âm lượng",
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Bấm bắt đầu → chọn \"Toàn màn hình\" → sang YouTube/TikTok mở video 5–10 giây rồi quay lại xem Peak dB.",
+                    text = "Bấm bắt đầu → chọn \"Toàn màn hình\" → mở video/livestream tiếng Anh khoảng 10–15 giây rồi quay lại xem phụ đề & lịch sử.",
                     color = Color(0xFF7D8798),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center
@@ -654,7 +944,69 @@ private fun AudioCaptureTestCard(
                     onClick = onStop,
                     border = BorderStroke(1.dp, Color(0xFFFF9B9B))
                 ) {
-                    Text("⏹ Dừng thu âm", color = Color(0xFFFF9B9B), fontWeight = FontWeight.SemiBold)
+                    Text("⏹ Dừng nghe & chốt câu", color = Color(0xFFFF9B9B), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranscriptHistoryCard(
+    items: List<TranscriptHistoryItem>,
+    onClear: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
+        border = BorderStroke(1.dp, Color(0xFF2D3548))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Câu vừa nghe gần đây (${items.size})",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                TextButton(
+                    onClick = onClear,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("Xóa", color = Color(0xFF9AA4B2), fontSize = 12.sp)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            items.forEachIndexed { idx, item ->
+                if (idx > 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                            .height(1.dp)
+                            .background(Color(0xFF262E3F))
+                    )
+                }
+                Text(
+                    text = item.english,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                if (item.vietnamese.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = item.vietnamese,
+                        color = Color(0xFFAAB4C4),
+                        fontSize = 12.sp
+                    )
                 }
             }
         }
