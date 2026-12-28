@@ -1,6 +1,14 @@
 package com.yourname.subtap.ui
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.speech.tts.TextToSpeech
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,6 +20,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,7 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -59,6 +70,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import androidx.core.content.ContextCompat
+import com.yourname.subtap.engine.AudioCaptureHub
+import com.yourname.subtap.engine.AudioCaptureService
+import com.yourname.subtap.engine.AudioCaptureState
 import com.yourname.subtap.engine.LiveSubtitleController
 import com.yourname.subtap.engine.ModelStatus
 import com.yourname.subtap.engine.OfflineEnViTranslator
@@ -160,6 +175,7 @@ fun TapSubtitleDemoScreen() {
 
     val translator = remember { OfflineEnViTranslator() }
     val modelStatus by translator.modelStatus.collectAsState()
+    val captureState by AudioCaptureHub.state.collectAsState()
 
     val controller = remember(scope, translator) {
         LiveSubtitleController(
@@ -170,6 +186,63 @@ fun TapSubtitleDemoScreen() {
     val liveState by controller.uiState.collectAsState()
 
     val wordTranslationCache = remember { mutableStateMapOf<String, String>() }
+
+    // Bộ xin quyền thu âm nội bộ (MediaProjection)
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            AudioCaptureService.start(context, result.resultCode, data)
+        } else {
+            AudioCaptureHub.setMessage("Bạn đã hủy cấp quyền chia sẻ âm thanh.")
+        }
+    }
+
+    val startProjectionPrompt: () -> Unit = {
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        if (audioGranted) {
+            startProjectionPrompt()
+        } else {
+            AudioCaptureHub.setError("Cần quyền Ghi âm (micro) để Android cho phép thu âm nội bộ.")
+        }
+    }
+
+    val onStartCaptureClick: () -> Unit = {
+        val neededPermissions = buildList {
+            if (ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (neededPermissions.isEmpty()) {
+            startProjectionPrompt()
+        } else {
+            permissionLauncher.launch(neededPermissions.toTypedArray())
+        }
+    }
 
     // Khởi tạo bộ đọc tiếng Anh (TextToSpeech)
     var isTtsReady by remember { mutableStateOf(false) }
@@ -211,7 +284,6 @@ fun TapSubtitleDemoScreen() {
     val staticEnglish = "I can't believe it's already working, really smoothly!"
     var staticVietnamese by remember { mutableStateOf("Tôi không thể tin là nó đã chạy mượt đến vậy!") }
 
-    // Tự dịch lại câu mẫu tĩnh bằng ML Kit khi gói dịch đã sẵn sàng
     LaunchedEffect(modelStatus) {
         if (modelStatus is ModelStatus.Ready) {
             val mlTranslated = translator.translate(staticEnglish)
@@ -221,7 +293,6 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    // Bộ giả lập người nói live từng từ (260 ms/từ)
     LaunchedEffect(isLiveMode, isLivePlaying, simulationRunId) {
         if (!isLiveMode || !isLivePlaying) return@LaunchedEffect
         for (sIdx in simSentenceIndex until demoLiveSentences.size) {
@@ -255,12 +326,13 @@ fun TapSubtitleDemoScreen() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 32.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 28.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.2",
+                text = "SubTap v0.3",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -268,7 +340,6 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Thanh trạng thái gói dịch offline ML Kit
             ModelStatusBanner(
                 status = modelStatus,
                 onRetry = {
@@ -276,7 +347,16 @@ fun TapSubtitleDemoScreen() {
                 }
             )
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Thẻ kiểm tra thu âm thanh nội bộ (Chặng 3)
+            AudioCaptureTestCard(
+                state = captureState,
+                onStart = onStartCaptureClick,
+                onStop = { AudioCaptureService.stop(context) }
+            )
+
+            Spacer(modifier = Modifier.height(22.dp))
 
             Text(
                 text = if (isLiveMode) {
@@ -289,9 +369,8 @@ fun TapSubtitleDemoScreen() {
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Hiển thị dòng trước đó khi ở chế độ Live để không mất mạch nội dung
             if (isLiveMode && liveState.previousLine != null) {
                 val prev = liveState.previousLine!!
                 Column(
@@ -359,9 +438,8 @@ fun TapSubtitleDemoScreen() {
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
-            // Hàng nút chuyển chế độ & điều khiển giả lập Live
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -432,6 +510,151 @@ fun TapSubtitleDemoScreen() {
                     ) {
                         Text("Câu mẫu", color = Color(0xFF9AA4B2))
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioCaptureTestCard(
+    state: AudioCaptureState,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    val accentColor = when {
+        state.errorMessage != null -> Color(0xFFFF9B9B)
+        state.hasDetectedAudio -> Color(0xFF7BE0A8)
+        state.isCapturing -> Color(0xFF9EC5FE)
+        else -> Color(0xFFAAB4C4)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
+        border = BorderStroke(1.dp, Color(0xFF2D3548))
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Thu âm thanh nội bộ",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (state.isCapturing) "Đang chạy • ${state.elapsedSeconds}s" else "Đang tắt",
+                    color = accentColor,
+                    fontSize = 12.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = state.statusMessage,
+                color = accentColor,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Thanh đo mức âm lượng trực tiếp (-60 dB .. 0 dB)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF252C3B))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(state.normalizedLevel.coerceIn(0f, 1f))
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (state.currentDb > -45f) Color(0xFF7BE0A8) else Color(0xFF60708D))
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Hiện tại: ${state.currentDb.toInt()} dB",
+                    color = Color(0xFF8C97AA),
+                    fontSize = 11.sp
+                )
+                Text(
+                    text = "Đỉnh (Peak): ${state.peakDb.toInt()} dB",
+                    color = if (state.hasDetectedAudio) Color(0xFF7BE0A8) else Color(0xFF8C97AA),
+                    fontSize = 11.sp,
+                    fontWeight = if (state.hasDetectedAudio) FontWeight.SemiBold else FontWeight.Normal
+                )
+            }
+
+            // 24 vạch lịch sử âm lượng gần nhất (giúp xem lại ngay khi chuyển từ app video về)
+            if (state.recentLevels.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    val padded = List((24 - state.recentLevels.size).coerceAtLeast(0)) { 0f } +
+                        state.recentLevels
+                    padded.forEach { lvl ->
+                        val barColor = if (lvl > 0.25f) Color(0xFF7BE0A8) else Color(0xFF4B5568)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height((lvl * 28f).coerceAtLeast(2f).dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(barColor)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (!state.isCapturing) {
+                Button(
+                    onClick = onStart,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2D6CDF),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Bắt đầu thu âm nội bộ", fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Bấm bắt đầu → chọn \"Toàn màn hình\" → sang YouTube/TikTok mở video 5–10 giây rồi quay lại xem Peak dB.",
+                    color = Color(0xFF7D8798),
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center
+                )
+            } else {
+                OutlinedButton(
+                    onClick = onStop,
+                    border = BorderStroke(1.dp, Color(0xFFFF9B9B))
+                ) {
+                    Text("⏹ Dừng thu âm", color = Color(0xFFFF9B9B), fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -527,7 +750,6 @@ fun InteractiveSubtitleBox(
 
     var selectedIndex by remember { mutableStateOf<Int?>(null) }
 
-    // Khi không đóng băng mà chuyển sang câu mới thì tự đóng popup cũ
     LaunchedEffect(utteranceId, isFrozen) {
         if (!isFrozen) {
             selectedIndex = null
