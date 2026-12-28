@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -22,9 +23,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.yourname.subtap.MainActivity
+import com.yourname.subtap.overlay.OverlaySubtitleController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,15 +41,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.math.log10
 import kotlin.math.sqrt
 
+data class TranscriptHistoryItem(
+    val id: Long,
+    val english: String,
+    val vietnamese: String
+)
+
 data class AudioCaptureState(
     val isCapturing: Boolean = false,
+    val isOverlayVisible: Boolean = false,
     val activeSampleRate: Int = 0,
     val lastSampleRate: Int = 0,
     val currentDb: Float = -60f,
@@ -55,10 +72,17 @@ data class AudioCaptureState(
     val errorMessage: String? = null
 )
 
-/** Kênh trạng thái và luồng chữ nhận diện chung giữa AudioCaptureService và giao diện Compose. */
+/** Kênh trạng thái chung giữa AudioCaptureService, cửa sổ nổi và giao diện Compose. */
 object AudioCaptureHub {
     private val _state = MutableStateFlow(AudioCaptureState())
     val state: StateFlow<AudioCaptureState> = _state.asStateFlow()
+
+    private val _liveSubtitle = MutableStateFlow(LiveSubtitleState())
+    val liveSubtitle: StateFlow<LiveSubtitleState> = _liveSubtitle.asStateFlow()
+
+    private val _history = MutableStateFlow<List<TranscriptHistoryItem>>(emptyList())
+    val history: StateFlow<List<TranscriptHistoryItem>> = _history.asStateFlow()
+    private var nextHistoryId = 1L
 
     private val _speechEvents = MutableSharedFlow<SpeechEvent>(
         extraBufferCapacity = 64,
@@ -68,6 +92,34 @@ object AudioCaptureHub {
 
     fun emitSpeech(event: SpeechEvent) {
         _speechEvents.tryEmit(event)
+    }
+
+    fun updateLiveSubtitle(subtitle: LiveSubtitleState) {
+        _liveSubtitle.value = subtitle
+    }
+
+    fun addHistoryItem(english: String): Long {
+        val id = nextHistoryId++
+        _history.update { prev ->
+            (listOf(TranscriptHistoryItem(id, english, "")) + prev).take(20)
+        }
+        return id
+    }
+
+    fun updateHistoryTranslation(id: Long, vietnamese: String) {
+        _history.update { list ->
+            list.map { item ->
+                if (item.id == id) item.copy(vietnamese = vietnamese) else item
+            }
+        }
+    }
+
+    fun clearHistory() {
+        _history.value = emptyList()
+    }
+
+    fun setOverlayVisible(visible: Boolean) {
+        _state.update { it.copy(isOverlayVisible = visible) }
     }
 
     fun setSttStatus(text: String) {
@@ -82,6 +134,7 @@ object AudioCaptureHub {
         _state.update {
             it.copy(
                 isCapturing = false,
+                isOverlayVisible = false,
                 statusMessage = message,
                 errorMessage = message
             )
@@ -91,6 +144,7 @@ object AudioCaptureHub {
     fun markStarting() {
         _state.value = AudioCaptureState(
             isCapturing = true,
+            isOverlayVisible = false,
             statusMessage = "Đang khởi tạo luồng thu âm nội bộ...",
             sttStatus = "Đang kiểm tra mô hình Vosk...",
             errorMessage = null
@@ -137,6 +191,7 @@ object AudioCaptureHub {
             }
             prev.copy(
                 isCapturing = false,
+                isOverlayVisible = false,
                 currentDb = -60f,
                 normalizedLevel = 0f,
                 statusMessage = finalMessage
@@ -244,6 +299,16 @@ class AudioCaptureService : Service() {
     private val sttQueue = ArrayBlockingQueue<ByteArray>(50)
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var translator: OfflineEnViTranslator
+    private lateinit var liveController: LiveSubtitleController
+    private lateinit var overlayController: OverlaySubtitleController
+    private val wordCache = mutableMapOf<String, String>()
+
+    private var tts: TextToSpeech? = null
+    private var isTtsReady = false
+    private var isCleanedUp = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -256,6 +321,94 @@ class AudioCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+
+        translator = OfflineEnViTranslator()
+        serviceScope.launch { translator.ensureModelDownloaded() }
+
+        liveController = LiveSubtitleController(
+            scope = serviceScope,
+            translateEnToVi = { text -> translator.translate(text) }
+        )
+
+        tts = TextToSpeech(applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val res = tts?.setLanguage(Locale.US)
+                isTtsReady = res != TextToSpeech.LANG_MISSING_DATA &&
+                    res != TextToSpeech.LANG_NOT_SUPPORTED
+            }
+        }
+
+        overlayController = OverlaySubtitleController(
+            context = applicationContext,
+            onLookupStart = { liveController.freezeForWordLookup() },
+            onLookupEnd = { liveController.resumeLive() },
+            onTranslateWord = { word, onResult ->
+                val cached = wordCache[word]
+                if (!cached.isNullOrBlank()) {
+                    onResult(cached)
+                } else {
+                    serviceScope.launch {
+                        if (translator.modelStatus.value !is ModelStatus.Ready) {
+                            translator.ensureModelDownloaded()
+                        }
+                        val translated = translator.translate(word)
+                        if (translated.isNotBlank()) {
+                            wordCache[word] = translated
+                            onResult(translated)
+                        } else {
+                            onResult(null)
+                        }
+                    }
+                }
+            },
+            onSpeakWord = { word ->
+                if (isTtsReady && word.isNotBlank()) {
+                    tts?.speak(word, TextToSpeech.QUEUE_FLUSH, null, "subtap_overlay_word")
+                }
+            },
+            onTogglePause = {
+                liveController.setManualPaused(!liveController.uiState.value.isManuallyPaused)
+            },
+            onCloseAndStop = {
+                stopCapture()
+            }
+        )
+
+        // Đồng bộ trạng thái phụ đề live sang cả cửa sổ nổi và màn hình chính
+        serviceScope.launch {
+            liveController.uiState.collect { state ->
+                AudioCaptureHub.updateLiveSubtitle(state)
+                overlayController.renderSubtitle(state)
+            }
+        }
+
+        // Lắng nghe chữ nhận diện từ Vosk trên Main thread
+        serviceScope.launch {
+            AudioCaptureHub.speechEvents.collect { event ->
+                when (event) {
+                    is SpeechEvent.Partial -> liveController.onPartialSpeech(event.text)
+                    is SpeechEvent.Final -> {
+                        liveController.onFinalSpeech(event.text)
+                        val itemId = AudioCaptureHub.addHistoryItem(event.text)
+                        launch {
+                            if (translator.modelStatus.value is ModelStatus.Ready) {
+                                val vi = translator.translate(event.text)
+                                if (vi.isNotBlank()) {
+                                    AudioCaptureHub.updateHistoryTranslation(itemId, vi)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::overlayController.isInitialized) {
+            overlayController.onConfigurationChanged()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -264,8 +417,28 @@ class AudioCaptureService : Service() {
                 stopCapture()
                 return START_NOT_STICKY
             }
+            ACTION_TOGGLE_OVERLAY -> {
+                if (isCapturing) {
+                    if (overlayController.isVisible) {
+                        overlayController.hide()
+                        AudioCaptureHub.setOverlayVisible(false)
+                    } else if (Settings.canDrawOverlays(this)) {
+                        overlayController.show()
+                        AudioCaptureHub.setOverlayVisible(overlayController.isVisible)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_SET_PAUSED -> {
+                if (isCapturing) {
+                    val paused = intent.getBooleanExtra(EXTRA_PAUSED, false)
+                    liveController.setManualPaused(paused)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val showOverlay = intent.getBooleanExtra(EXTRA_SHOW_OVERLAY, true)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
@@ -279,22 +452,20 @@ class AudioCaptureService : Service() {
                     return START_NOT_STICKY
                 }
 
-                startCapture(resultCode, resultData)
+                startCapture(resultCode, resultData, showOverlay)
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        if (isCapturing || mediaProjection != null) {
-            stopCapture()
-        }
+        performFinalCleanup()
         super.onDestroy()
     }
 
-    private fun startCapture(resultCode: Int, resultData: Intent) {
+    private fun startCapture(resultCode: Int, resultData: Intent, showOverlay: Boolean) {
         if (isCapturing) {
-            stopCapture()
+            stopActiveStreamsOnly()
         }
 
         val hasAudioPermission = ContextCompat.checkSelfPermission(
@@ -308,7 +479,7 @@ class AudioCaptureService : Service() {
         }
 
         try {
-            val notification = buildNotification("Đang chuẩn bị thu âm nội bộ...")
+            val notification = buildNotification("Đang chuẩn bị nghe & dịch nội bộ...")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -349,8 +520,18 @@ class AudioCaptureService : Service() {
         projection.registerCallback(projectionCallback, mainHandler)
 
         sttQueue.clear()
+        liveController.reset()
+        serviceScope.launch { translator.ensureModelDownloaded() }
+
         isCapturing = true
         AudioCaptureHub.markStarting()
+
+        if (showOverlay && Settings.canDrawOverlays(this)) {
+            overlayController.show()
+            AudioCaptureHub.setOverlayVisible(true)
+        } else {
+            AudioCaptureHub.setOverlayVisible(false)
+        }
 
         val modelDir = VoskModelManager.resolveModelDir(applicationContext)
         if (modelDir != null) {
@@ -396,7 +577,6 @@ class AudioCaptureService : Service() {
                     AudioCaptureHub.emitSpeech(event)
                 }
             }
-            // Chốt nốt các từ cuối cùng ngay trước khi bấm Dừng
             recognizer.flush { event ->
                 AudioCaptureHub.emitSpeech(event)
             }
@@ -428,8 +608,10 @@ class AudioCaptureService : Service() {
                 .build()
         } catch (e: Exception) {
             mainHandler.post {
-                AudioCaptureHub.setError("Thiết bị không hỗ trợ cấu hình thu âm nội bộ: ${e.localizedMessage}")
-                stopCapture()
+                if (sessionCounter == mySession) {
+                    AudioCaptureHub.setError("Thiết bị không hỗ trợ thu âm nội bộ: ${e.localizedMessage}")
+                    stopCapture()
+                }
             }
             return
         }
@@ -437,10 +619,12 @@ class AudioCaptureService : Service() {
         val chosen = tryCreateAudioRecord(config, 16000) ?: tryCreateAudioRecord(config, 48000)
         if (chosen == null) {
             mainHandler.post {
-                AudioCaptureHub.setError(
-                    "Không mở được AudioRecord nội bộ trên máy này (16 kHz & 48 kHz đều thất bại)."
-                )
-                stopCapture()
+                if (sessionCounter == mySession) {
+                    AudioCaptureHub.setError(
+                        "Không mở được AudioRecord nội bộ trên máy này (16 kHz & 48 kHz đều thất bại)."
+                    )
+                    stopCapture()
+                }
             }
             return
         }
@@ -453,13 +637,14 @@ class AudioCaptureService : Service() {
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 mainHandler.post {
-                    AudioCaptureHub.setError("AudioRecord không chuyển sang trạng thái đang thu.")
-                    stopCapture()
+                    if (sessionCounter == mySession) {
+                        AudioCaptureHub.setError("AudioRecord không chuyển sang trạng thái đang thu.")
+                        stopCapture()
+                    }
                 }
                 return
             }
 
-            // Đọc từng mảnh ~100 ms để phụ đề streaming mượt và phản hồi nhanh
             val chunkShorts = ShortArray(sampleRate / 10)
             val startTimeMs = System.currentTimeMillis()
             var lastNotificationSec = -1
@@ -518,8 +703,10 @@ class AudioCaptureService : Service() {
                     }
                 } else if (readCount < 0 && isCapturing && sessionCounter == mySession) {
                     mainHandler.post {
-                        AudioCaptureHub.setError("Luồng AudioRecord bị gián đoạn (mã lỗi $readCount).")
-                        stopCapture()
+                        if (sessionCounter == mySession) {
+                            AudioCaptureHub.setError("Luồng AudioRecord bị gián đoạn (mã lỗi $readCount).")
+                            stopCapture()
+                        }
                     }
                     break
                 }
@@ -527,8 +714,10 @@ class AudioCaptureService : Service() {
         } catch (e: Exception) {
             if (isCapturing && sessionCounter == mySession) {
                 mainHandler.post {
-                    AudioCaptureHub.setError("Lỗi khi đọc âm thanh: ${e.localizedMessage ?: "không rõ"}")
-                    stopCapture()
+                    if (sessionCounter == mySession) {
+                        AudioCaptureHub.setError("Lỗi khi đọc âm thanh: ${e.localizedMessage ?: "không rõ"}")
+                        stopCapture()
+                    }
                 }
             }
         } finally {
@@ -576,8 +765,7 @@ class AudioCaptureService : Service() {
         }
     }
 
-    private fun stopCapture(customMessage: String? = null) {
-        val wasCapturing = isCapturing
+    private fun stopActiveStreamsOnly() {
         isCapturing = false
         sttQueue.offer(ByteArray(0))
 
@@ -590,6 +778,18 @@ class AudioCaptureService : Service() {
             runCatching { proj.unregisterCallback(projectionCallback) }
             runCatching { proj.stop() }
         }
+    }
+
+    private fun stopCapture(customMessage: String? = null) {
+        val wasCapturing = isCapturing
+        val stoppingSession = sessionCounter
+        val worker = sttThread
+        stopActiveStreamsOnly()
+
+        if (::overlayController.isInitialized) {
+            overlayController.hide()
+        }
+        AudioCaptureHub.setOverlayVisible(false)
 
         if (customMessage != null) {
             AudioCaptureHub.setError(customMessage)
@@ -597,6 +797,22 @@ class AudioCaptureService : Service() {
             AudioCaptureHub.markStopped()
         }
 
+        // Cho phép luồng Vosk chốt nốt vài từ cuối (~500 ms) trước khi đóng Service
+        if (worker != null && worker.isAlive) {
+            thread(start = true, name = "SubTapFlushStop") {
+                runCatching { worker.join(550L) }
+                mainHandler.post {
+                    if (sessionCounter == stoppingSession && !isCapturing) {
+                        stopForegroundAndSelf()
+                    }
+                }
+            }
+        } else {
+            stopForegroundAndSelf()
+        }
+    }
+
+    private fun stopForegroundAndSelf() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -606,13 +822,30 @@ class AudioCaptureService : Service() {
         stopSelf()
     }
 
+    private fun performFinalCleanup() {
+        if (isCleanedUp) return
+        isCleanedUp = true
+        stopActiveStreamsOnly()
+        if (::overlayController.isInitialized) {
+            overlayController.hide()
+        }
+        serviceScope.cancel()
+        runCatching { tts?.stop() }
+        runCatching { tts?.shutdown() }
+        tts = null
+        isTtsReady = false
+        if (::translator.isInitialized) {
+            translator.close()
+        }
+    }
+
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Thu âm nội bộ SubTap",
+            "Thu âm & phụ đề nổi SubTap",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Hiển thị trạng thái khi SubTap đang thu âm thanh từ ứng dụng khác"
+            description = "Hiển thị trạng thái khi SubTap đang nghe và dịch phụ đề nổi"
         }
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(channel)
@@ -629,6 +862,16 @@ class AudioCaptureService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val toggleOverlayIntent = Intent(this, AudioCaptureService::class.java).apply {
+            action = ACTION_TOGGLE_OVERLAY
+        }
+        val toggleOverlayPending = PendingIntent.getService(
+            this,
+            2,
+            toggleOverlayIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val stopIntent = Intent(this, AudioCaptureService::class.java).apply {
             action = ACTION_STOP
         }
@@ -641,11 +884,12 @@ class AudioCaptureService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("SubTap đang nghe & dịch nội bộ")
+            .setContentTitle("SubTap Live")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
+            .addAction(android.R.drawable.ic_menu_view, "Ẩn/Hiện sub", toggleOverlayPending)
             .addAction(android.R.drawable.ic_media_pause, "Dừng", stopPending)
             .build()
     }
@@ -660,14 +904,19 @@ class AudioCaptureService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_START = "com.yourname.subtap.action.START_CAPTURE"
         private const val ACTION_STOP = "com.yourname.subtap.action.STOP_CAPTURE"
+        private const val ACTION_TOGGLE_OVERLAY = "com.yourname.subtap.action.TOGGLE_OVERLAY"
+        private const val ACTION_SET_PAUSED = "com.yourname.subtap.action.SET_PAUSED"
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_RESULT_DATA = "extra_result_data"
+        private const val EXTRA_SHOW_OVERLAY = "extra_show_overlay"
+        private const val EXTRA_PAUSED = "extra_paused"
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        fun start(context: Context, resultCode: Int, data: Intent, showOverlay: Boolean) {
             val intent = Intent(context, AudioCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_SHOW_OVERLAY, showOverlay)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -675,6 +924,21 @@ class AudioCaptureService : Service() {
         fun stop(context: Context) {
             val intent = Intent(context, AudioCaptureService::class.java).apply {
                 action = ACTION_STOP
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun toggleOverlay(context: Context) {
+            val intent = Intent(context, AudioCaptureService::class.java).apply {
+                action = ACTION_TOGGLE_OVERLAY
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun setManualPaused(context: Context, paused: Boolean) {
+            val intent = Intent(context, AudioCaptureService::class.java).apply {
+                action = ACTION_SET_PAUSED
+                putExtra(EXTRA_PAUSED, paused)
             }
             runCatching { context.startService(intent) }
         }
