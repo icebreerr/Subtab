@@ -16,6 +16,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 sealed interface SpeechEvent {
@@ -50,6 +51,9 @@ object VoskModelManager {
 
     private fun modelStorageDir(context: Context): File =
         File(modelsBaseDir(context), MODEL_FOLDER_NAME)
+
+    private fun formatMb(bytes: Long): String =
+        String.format(Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
 
     /** Tìm thư mục gốc hợp lệ của mô hình Vosk (chứa am/final.mdl và conf/mfcc.conf). */
     private fun findValidModelRoot(dir: File, maxDepth: Int = 3): File? {
@@ -91,17 +95,14 @@ object VoskModelManager {
             downloadWithRedirects(MODEL_DOWNLOAD_URL, tempZip) { downloaded, total ->
                 if (total > 0L) {
                     val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                    val mbDone = downloaded / (1024f * 1024f)
-                    val mbTotal = total / (1024f * 1024f)
                     _state.value = VoskModelState.Downloading(
                         progressPercent = pct,
-                        label = "Đang tải mô hình Vosk EN: $pct% (%.1f / %.1f MB)".format(mbDone, mbTotal)
+                        label = "Đang tải mô hình Vosk EN: $pct% (${formatMb(downloaded)} / ${formatMb(total)} MB)"
                     )
                 } else {
-                    val mbDone = downloaded / (1024f * 1024f)
                     _state.value = VoskModelState.Downloading(
                         progressPercent = null,
-                        label = "Đang tải mô hình Vosk EN: %.1f MB...".format(mbDone)
+                        label = "Đang tải mô hình Vosk EN: ${formatMb(downloaded)} MB..."
                     )
                 }
             }
