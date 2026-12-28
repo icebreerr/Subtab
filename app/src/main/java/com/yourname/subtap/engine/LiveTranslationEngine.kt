@@ -51,12 +51,9 @@ class OfflineEnViTranslator {
     private val _modelStatus = MutableStateFlow<ModelStatus>(ModelStatus.Idle)
     val modelStatus: StateFlow<ModelStatus> = _modelStatus.asStateFlow()
 
-    /**
-     * Tải gói ngôn ngữ nếu máy chưa có.
-     * Nếu đã tải rồi thì ML Kit báo sẵn sàng ngay cả khi tắt mạng.
-     */
     suspend fun ensureModelDownloaded() {
         if (isClosed || _modelStatus.value is ModelStatus.Downloading) return
+        if (_modelStatus.value is ModelStatus.Ready) return
         _modelStatus.value = ModelStatus.Downloading
         try {
             val conditions = DownloadConditions.Builder().build()
@@ -92,14 +89,12 @@ class OfflineEnViTranslator {
     }
 }
 
-/** Dòng phụ đề ngay trước đó đã chốt xong câu. */
 data class CompletedLine(
     val utteranceId: Long,
     val english: String,
     val vietnamese: String
 )
 
-/** Trạng thái hiển thị phụ đề theo thời gian thực. */
 data class LiveSubtitleState(
     val utteranceId: Long = 0L,
     val previousLine: CompletedLine? = null,
@@ -107,19 +102,21 @@ data class LiveSubtitleState(
     val liveTailEnglish: String = "",
     val vietnameseDraft: String = "",
     val isTranslationFinal: Boolean = false,
-    val isFrozenForLookup: Boolean = false
+    val isFrozenForLookup: Boolean = false,
+    val isManuallyPaused: Boolean = false
 ) {
     val fullEnglishText: String
         get() = listOf(stableEnglish, liveTailEnglish)
             .filter { it.isNotBlank() }
             .joinToString(" ")
+
+    val isEffectivelyFrozen: Boolean
+        get() = isFrozenForLookup || isManuallyPaused
 }
 
 /**
  * Điều phối chữ chạy từng từ (streaming) + dịch cuốn chiếu:
- * - Gọi onPartialSpeech liên tục khi có từ mới.
- * - Gọi onFinalSpeech khi ngắt câu.
- * - Gọi freezeForWordLookup khi người dùng chạm vào từ để không trôi câu.
+ * - Tách riêng isFrozenForLookup (tự động khi chạm từ) và isManuallyPaused (người dùng bấm tạm dừng).
  */
 class LiveSubtitleController(
     private val scope: CoroutineScope,
@@ -234,7 +231,31 @@ class LiveSubtitleController(
     }
 
     fun resumeLive() {
-        _uiState.value = latestState.copy(isFrozenForLookup = false)
+        val manualPaused = _uiState.value.isManuallyPaused
+        if (manualPaused) {
+            _uiState.update { it.copy(isFrozenForLookup = false) }
+        } else {
+            _uiState.value = latestState.copy(
+                isFrozenForLookup = false,
+                isManuallyPaused = false
+            )
+        }
+    }
+
+    fun setManualPaused(paused: Boolean) {
+        if (paused) {
+            _uiState.update { it.copy(isManuallyPaused = true) }
+        } else {
+            val lookupFrozen = _uiState.value.isFrozenForLookup
+            if (lookupFrozen) {
+                _uiState.update { it.copy(isManuallyPaused = false) }
+            } else {
+                _uiState.value = latestState.copy(
+                    isFrozenForLookup = false,
+                    isManuallyPaused = false
+                )
+            }
+        }
     }
 
     fun reset() {
@@ -251,8 +272,12 @@ class LiveSubtitleController(
     }
 
     private fun pushToUiIfNotFrozen() {
-        if (!_uiState.value.isFrozenForLookup) {
-            _uiState.value = latestState.copy(isFrozenForLookup = false)
+        val cur = _uiState.value
+        if (!cur.isFrozenForLookup && !cur.isManuallyPaused) {
+            _uiState.value = latestState.copy(
+                isFrozenForLookup = false,
+                isManuallyPaused = false
+            )
         }
     }
 
