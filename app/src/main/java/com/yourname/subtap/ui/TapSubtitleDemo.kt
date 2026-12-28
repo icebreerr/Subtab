@@ -3,9 +3,12 @@ package com.yourname.subtap.ui
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +43,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,8 +53,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +64,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,40 +78,26 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.yourname.subtap.data.SharedWordDictionary
+import com.yourname.subtap.data.WordEntry
 import com.yourname.subtap.engine.AudioCaptureHub
 import com.yourname.subtap.engine.AudioCaptureService
 import com.yourname.subtap.engine.AudioCaptureState
 import com.yourname.subtap.engine.LiveSubtitleController
 import com.yourname.subtap.engine.ModelStatus
 import com.yourname.subtap.engine.OfflineEnViTranslator
-import com.yourname.subtap.engine.SpeechEvent
+import com.yourname.subtap.engine.TranscriptHistoryItem
 import com.yourname.subtap.engine.VoskModelManager
 import com.yourname.subtap.engine.VoskModelState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-data class WordEntry(
-    val word: String,
-    val ipa: String,
-    val partOfSpeech: String,
-    val meaning: String
-)
-
-data class WordToken(
-    val display: String,
-    val lookupKey: String
-)
-
 private data class StyledWordToken(
-    val token: WordToken,
+    val token: com.yourname.subtap.data.WordToken,
     val isLiveTail: Boolean
-)
-
-private data class TranscriptHistoryItem(
-    val id: Long,
-    val english: String,
-    val vietnamese: String
 )
 
 private enum class DisplayMode {
@@ -116,53 +106,12 @@ private enum class DisplayMode {
     REAL_LIVE
 }
 
-private val demoDictionary = mapOf(
-    "i" to WordEntry("I", "/aɪ/", "pron.", "tôi, mình"),
-    "can't" to WordEntry("can't", "/kænt/", "modal v.", "không thể (cannot)"),
-    "believe" to WordEntry("believe", "/bɪˈliːv/", "v.", "tin tưởng, cho rằng"),
-    "it's" to WordEntry("it's", "/ɪts/", "contr.", "nó là / nó đang (it is, it has)"),
-    "already" to WordEntry("already", "/ɔːlˈredi/", "adv.", "đã, rồi"),
-    "work" to WordEntry("work", "/wɜːrk/", "v.", "hoạt động, làm việc"),
-    "really" to WordEntry("really", "/ˈrɪəli/", "adv.", "thực sự"),
-    "smoothly" to WordEntry("smoothly", "/ˈsmuːðli/", "adv.", "một cách mượt mà, trơn tru")
-)
-
 private val demoLiveSentences = listOf(
     "Welcome back to the livestream, everyone! I really appreciate you joining tonight.",
     "If you can't understand a fast speaker, just tap any word right on the screen.",
     "Actually, my headphones are working smoothly even with loud background music.",
     "Leave a comment below if you want to practice English pronunciation together!"
 )
-
-fun tokenizeSentence(sentence: String): List<WordToken> {
-    return sentence
-        .trim()
-        .split(Regex("\\s+"))
-        .filter { it.isNotEmpty() }
-        .map { raw ->
-            val cleaned = raw
-                .trim { !it.isLetterOrDigit() && it != '\'' && it != '’' }
-                .replace('’', '\'')
-                .lowercase()
-            WordToken(display = raw, lookupKey = cleaned)
-        }
-}
-
-fun lookupDemoWord(
-    key: String,
-    dictionary: Map<String, WordEntry>
-): WordEntry? {
-    dictionary[key]?.let { return it }
-    val candidates = listOfNotNull(
-        if (key.endsWith("ing") && key.length > 4) key.removeSuffix("ing") else null,
-        if (key.endsWith("ing") && key.length > 4) key.removeSuffix("ing") + "e" else null,
-        if (key.endsWith("ed") && key.length > 3) key.removeSuffix("ed") else null,
-        if (key.endsWith("ed") && key.length > 3) key.removeSuffix("ed") + "e" else null,
-        if (key.endsWith("es") && key.length > 3) key.removeSuffix("es") else null,
-        if (key.endsWith("s") && key.length > 2) key.removeSuffix("s") else null
-    )
-    return candidates.firstNotNullOfOrNull { dictionary[it] }
-}
 
 private class WordPopupPositionProvider(
     private val gapPx: Int,
@@ -188,24 +137,39 @@ private class WordPopupPositionProvider(
 @Composable
 fun TapSubtitleDemoScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     val translator = remember { OfflineEnViTranslator() }
     val modelStatus by translator.modelStatus.collectAsState()
     val voskState by VoskModelManager.state.collectAsState()
     val captureState by AudioCaptureHub.state.collectAsState()
+    val serviceLiveState by AudioCaptureHub.liveSubtitle.collectAsState()
+    val historyItems by AudioCaptureHub.history.collectAsState()
 
-    val controller = remember(scope, translator) {
+    val simController = remember(scope, translator) {
         LiveSubtitleController(
             scope = scope,
             translateEnToVi = { text -> translator.translate(text) }
         )
     }
-    val liveState by controller.uiState.collectAsState()
+    val simLiveState by simController.uiState.collectAsState()
 
     val wordTranslationCache = remember { mutableStateMapOf<String, String>() }
-    val historyItems = remember { mutableStateListOf<TranscriptHistoryItem>() }
-    var nextHistoryId by remember { mutableLongStateOf(1L) }
+
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var autoOpenOverlay by remember { mutableStateOf(true) }
+
+    // Tự cập nhật trạng thái quyền Overlay ngay khi quay lại từ phần Cài đặt
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPermission = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var displayMode by remember { mutableStateOf(DisplayMode.STATIC) }
     var isSimPlaying by remember { mutableStateOf(false) }
@@ -213,7 +177,14 @@ fun TapSubtitleDemoScreen() {
     var simWordIndex by remember { mutableIntStateOf(1) }
     var simulationRunId by remember { mutableIntStateOf(0) }
 
-    // Bộ chọn file ZIP Vosk dự phòng
+    val openOverlaySettings: () -> Unit = {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching { context.startActivity(intent) }
+    }
+
     val zipPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -222,13 +193,13 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    // Bộ xin quyền thu âm nội bộ (MediaProjection)
     val projectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            AudioCaptureService.start(context, result.resultCode, data)
+            val shouldShowOverlay = autoOpenOverlay && Settings.canDrawOverlays(context)
+            AudioCaptureService.start(context, result.resultCode, data, shouldShowOverlay)
         } else {
             AudioCaptureHub.setMessage("Bạn đã hủy cấp quyền chia sẻ âm thanh.")
         }
@@ -279,7 +250,6 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    // Khởi tạo bộ đọc tiếng Anh (TextToSpeech)
     var isTtsReady by remember { mutableStateOf(false) }
     val ttsRef = remember { mutableStateOf<TextToSpeech?>(null) }
 
@@ -313,42 +283,11 @@ fun TapSubtitleDemoScreen() {
         translator.ensureModelDownloaded()
     }
 
-    // Khi bắt đầu thu âm thật -> tự chuyển khung phụ đề sang chế độ trực tiếp
+    // Khi phiên thu thật đang chạy -> tự chuyển khung phụ đề chính sang chế độ Real Live
     LaunchedEffect(captureState.isCapturing) {
         if (captureState.isCapturing) {
             isSimPlaying = false
             displayMode = DisplayMode.REAL_LIVE
-            controller.reset()
-        }
-    }
-
-    // Lắng nghe chữ nhận diện từ Vosk mà không chặn vòng thu bởi lời gọi dịch
-    LaunchedEffect(controller, translator) {
-        AudioCaptureHub.speechEvents.collect { event ->
-            isSimPlaying = false
-            displayMode = DisplayMode.REAL_LIVE
-            when (event) {
-                is SpeechEvent.Partial -> controller.onPartialSpeech(event.text)
-                is SpeechEvent.Final -> {
-                    controller.onFinalSpeech(event.text)
-                    val itemId = nextHistoryId++
-                    historyItems.add(0, TranscriptHistoryItem(itemId, event.text, ""))
-                    if (historyItems.size > 10) {
-                        historyItems.removeAt(historyItems.lastIndex)
-                    }
-                    scope.launch {
-                        if (translator.modelStatus.value is ModelStatus.Ready) {
-                            val vi = translator.translate(event.text)
-                            if (vi.isNotBlank()) {
-                                val idx = historyItems.indexOfFirst { it.id == itemId }
-                                if (idx >= 0) {
-                                    historyItems[idx] = historyItems[idx].copy(vietnamese = vi)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -364,7 +303,6 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    // Bộ giả lập Live từng từ (khi muốn thử mà chưa mở video ngoài)
     LaunchedEffect(displayMode, isSimPlaying, simulationRunId) {
         if (displayMode != DisplayMode.SIMULATION || !isSimPlaying) return@LaunchedEffect
         for (sIdx in simSentenceIndex until demoLiveSentences.size) {
@@ -374,10 +312,10 @@ fun TapSubtitleDemoScreen() {
             for (wIdx in startWord..words.size) {
                 simSentenceIndex = sIdx
                 simWordIndex = wIdx
-                controller.onPartialSpeech(words.take(wIdx).joinToString(" "))
+                simController.onPartialSpeech(words.take(wIdx).joinToString(" "))
                 delay(260L)
             }
-            controller.onFinalSpeech(sentence)
+            simController.onFinalSpeech(sentence)
             simSentenceIndex = sIdx + 1
             simWordIndex = 1
             delay(1200L)
@@ -403,7 +341,7 @@ fun TapSubtitleDemoScreen() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.4",
+                text = "SubTap v0.5",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -413,9 +351,7 @@ fun TapSubtitleDemoScreen() {
 
             ModelStatusBanner(
                 status = modelStatus,
-                onRetry = {
-                    scope.launch { translator.ensureModelDownloaded() }
-                }
+                onRetry = { scope.launch { translator.ensureModelDownloaded() } }
             )
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -423,9 +359,7 @@ fun TapSubtitleDemoScreen() {
             // Thẻ 1: Quản lý mô hình nhận diện giọng nói Vosk EN
             VoskModelCard(
                 state = voskState,
-                onDownload = {
-                    scope.launch { VoskModelManager.downloadAndInstall(context) }
-                },
+                onDownload = { scope.launch { VoskModelManager.downloadAndInstall(context) } },
                 onImportZip = {
                     zipPickerLauncher.launch(
                         arrayOf(
@@ -436,17 +370,29 @@ fun TapSubtitleDemoScreen() {
                         )
                     )
                 },
-                onDelete = {
-                    scope.launch { VoskModelManager.deleteModel(context) }
-                }
+                onDelete = { scope.launch { VoskModelManager.deleteModel(context) } }
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Thẻ 2: Thu âm nội bộ + trạng thái nhận diện giọng nói
+            // Thẻ 2: Quyền cửa sổ phụ đề nổi (Overlay)
+            OverlayPermissionCard(
+                hasPermission = hasOverlayPermission,
+                autoOpenOverlay = autoOpenOverlay,
+                isCapturing = captureState.isCapturing,
+                isOverlayVisible = captureState.isOverlayVisible,
+                onAutoOpenChanged = { autoOpenOverlay = it },
+                onGrantClick = openOverlaySettings,
+                onToggleOverlayNow = { AudioCaptureService.toggleOverlay(context) }
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Thẻ 3: Thu âm nội bộ + điều khiển phiên Live
             AudioCaptureTestCard(
                 state = captureState,
                 isVoskReady = voskState is VoskModelState.Ready,
+                willShowOverlay = autoOpenOverlay && hasOverlayPermission,
                 onStart = onStartCaptureClick,
                 onStop = { AudioCaptureService.stop(context) }
             )
@@ -466,8 +412,14 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            if (displayMode != DisplayMode.STATIC && liveState.previousLine != null) {
-                val prev = liveState.previousLine!!
+            val activeLiveState = if (displayMode == DisplayMode.REAL_LIVE) {
+                serviceLiveState
+            } else {
+                simLiveState
+            }
+
+            if (displayMode != DisplayMode.STATIC && activeLiveState.previousLine != null) {
+                val prev = activeLiveState.previousLine!!
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -510,8 +462,8 @@ fun TapSubtitleDemoScreen() {
                 )
             } else {
                 val displayedVi = when {
-                    liveState.vietnameseDraft.isNotBlank() -> liveState.vietnameseDraft
-                    liveState.fullEnglishText.isBlank() && displayMode == DisplayMode.REAL_LIVE -> {
+                    activeLiveState.vietnameseDraft.isNotBlank() -> activeLiveState.vietnameseDraft
+                    activeLiveState.fullEnglishText.isBlank() && displayMode == DisplayMode.REAL_LIVE -> {
                         if (captureState.isCapturing) {
                             if (voskState is VoskModelState.Ready) {
                                 "Đang lắng nghe giọng nói tiếng Anh..."
@@ -522,31 +474,43 @@ fun TapSubtitleDemoScreen() {
                             "Chưa có câu nào được ghi nhận trong phiên vừa rồi."
                         }
                     }
-                    liveState.fullEnglishText.isBlank() -> "Bấm \"Phát\" để chạy giả lập từng từ..."
+                    activeLiveState.fullEnglishText.isBlank() -> "Bấm \"Phát\" để chạy giả lập từng từ..."
                     modelStatus is ModelStatus.Downloading -> "Đang tải gói dịch Anh–Việt..."
                     modelStatus is ModelStatus.Ready -> "Đang dịch..."
                     else -> "Cần tải gói dịch Anh–Việt để dịch tự động."
                 }
                 InteractiveSubtitleBox(
-                    utteranceId = liveState.utteranceId,
-                    stableEnglish = liveState.stableEnglish,
-                    liveTailEnglish = liveState.liveTailEnglish,
+                    utteranceId = activeLiveState.utteranceId,
+                    stableEnglish = activeLiveState.stableEnglish,
+                    liveTailEnglish = activeLiveState.liveTailEnglish,
                     vietnameseTranslation = displayedVi,
-                    isVietnameseDraft = !liveState.isTranslationFinal && liveState.vietnameseDraft.isNotBlank(),
-                    isFrozen = liveState.isFrozenForLookup,
+                    isVietnameseDraft = !activeLiveState.isTranslationFinal &&
+                        activeLiveState.vietnameseDraft.isNotBlank(),
+                    isFrozen = activeLiveState.isEffectivelyFrozen,
                     isTtsReady = isTtsReady,
                     modelStatus = modelStatus,
                     wordTranslationCache = wordTranslationCache,
                     translateWord = { translator.translate(it) },
                     onSpeakWord = speakWord,
-                    onLookupStart = { controller.freezeForWordLookup() },
-                    onLookupEnd = { controller.resumeLive() }
+                    onLookupStart = {
+                        if (displayMode == DisplayMode.SIMULATION) {
+                            simController.freezeForWordLookup()
+                        } else {
+                            AudioCaptureService.setManualPaused(context, true)
+                        }
+                    },
+                    onLookupEnd = {
+                        if (displayMode == DisplayMode.SIMULATION) {
+                            simController.resumeLive()
+                        } else {
+                            AudioCaptureService.setManualPaused(context, false)
+                        }
+                    }
                 )
             }
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Hàng nút chuyển chế độ thử nghiệm
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -558,7 +522,7 @@ fun TapSubtitleDemoScreen() {
                                 displayMode = DisplayMode.SIMULATION
                                 simSentenceIndex = 0
                                 simWordIndex = 1
-                                controller.reset()
+                                simController.reset()
                                 simulationRunId++
                                 isSimPlaying = true
                             }
@@ -572,7 +536,7 @@ fun TapSubtitleDemoScreen() {
                                 if (simSentenceIndex >= demoLiveSentences.size) {
                                     simSentenceIndex = 0
                                     simWordIndex = 1
-                                    controller.reset()
+                                    simController.reset()
                                     simulationRunId++
                                     isSimPlaying = true
                                 } else {
@@ -597,7 +561,7 @@ fun TapSubtitleDemoScreen() {
                             onClick = {
                                 simSentenceIndex = 0
                                 simWordIndex = 1
-                                controller.reset()
+                                simController.reset()
                                 simulationRunId++
                                 isSimPlaying = true
                             }
@@ -607,7 +571,7 @@ fun TapSubtitleDemoScreen() {
                         TextButton(
                             onClick = {
                                 isSimPlaying = false
-                                controller.resumeLive()
+                                simController.resumeLive()
                                 displayMode = DisplayMode.STATIC
                             }
                         ) {
@@ -616,12 +580,7 @@ fun TapSubtitleDemoScreen() {
                     }
                     DisplayMode.REAL_LIVE -> {
                         if (!captureState.isCapturing) {
-                            OutlinedButton(
-                                onClick = {
-                                    controller.resumeLive()
-                                    displayMode = DisplayMode.STATIC
-                                }
-                            ) {
+                            OutlinedButton(onClick = { displayMode = DisplayMode.STATIC }) {
                                 Text("Về câu mẫu", color = Color.White)
                             }
                         }
@@ -629,16 +588,112 @@ fun TapSubtitleDemoScreen() {
                 }
             }
 
-            // Lịch sử các câu vừa nhận diện (giúp kiểm tra ngay sau khi quay lại từ app video)
             if (historyItems.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(22.dp))
                 TranscriptHistoryCard(
                     items = historyItems,
-                    onClear = { historyItems.clear() }
+                    onClear = { AudioCaptureHub.clearHistory() }
                 )
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun OverlayPermissionCard(
+    hasPermission: Boolean,
+    autoOpenOverlay: Boolean,
+    isCapturing: Boolean,
+    isOverlayVisible: Boolean,
+    onAutoOpenChanged: (Boolean) -> Unit,
+    onGrantClick: () -> Unit,
+    onToggleOverlayNow: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
+        border = BorderStroke(1.dp, Color(0xFF2D3548))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Phụ đề nổi trên video (Overlay)",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (hasPermission) "● Đã cấp quyền" else "Chưa cấp quyền",
+                    color = if (hasPermission) Color(0xFF7BE0A8) else Color(0xFFFFE066),
+                    fontSize = 12.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            if (!hasPermission) {
+                Text(
+                    text = "Cần bật quyền \"Hiển thị trên ứng dụng khác\" để phụ đề hiện thẳng lên YouTube / TikTok Live và chạm dịch từ ngay trên video.",
+                    color = Color(0xFFAAB4C4),
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onGrantClick,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFFE066),
+                        contentColor = Color(0xFF10131A)
+                    )
+                ) {
+                    Text("Cấp quyền Overlay", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Tự mở phụ đề nổi khi bấm bắt đầu",
+                        color = Color(0xFFD5DCE6),
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = autoOpenOverlay,
+                        onCheckedChange = onAutoOpenChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF10131A),
+                            checkedTrackColor = Color(0xFF7BE0A8)
+                        )
+                    )
+                }
+
+                if (isCapturing) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(onClick = onToggleOverlayNow) {
+                        Text(
+                            text = if (isOverlayVisible) "Ẩn cửa sổ nổi tạm thời" else "Hiện lại cửa sổ nổi",
+                            color = Color.White,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Mẹo Xiaomi/Redmi: nếu phụ đề tự tắt sau vài phút, vào Cài đặt → Ứng dụng → SubTap → Tiết kiệm pin → Không hạn chế.",
+                    color = Color(0xFF7D8798),
+                    fontSize = 11.sp
+                )
+            }
         }
     }
 }
@@ -797,6 +852,7 @@ private fun VoskModelCard(
 private fun AudioCaptureTestCard(
     state: AudioCaptureState,
     isVoskReady: Boolean,
+    willShowOverlay: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -928,13 +984,17 @@ private fun AudioCaptureTestCard(
                     )
                 ) {
                     Text(
-                        text = if (isVoskReady) "Bắt đầu nghe & dịch Live" else "Bắt đầu thu thử âm lượng",
+                        text = when {
+                            isVoskReady && willShowOverlay -> "Bắt đầu & bật phụ đề nổi"
+                            isVoskReady -> "Bắt đầu nghe & dịch Live"
+                            else -> "Bắt đầu thu thử âm lượng"
+                        },
                         fontWeight = FontWeight.SemiBold
                     )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Bấm bắt đầu → chọn \"Toàn màn hình\" → mở video/livestream tiếng Anh khoảng 10–15 giây rồi quay lại xem phụ đề & lịch sử.",
+                    text = "Bấm bắt đầu → chọn \"Toàn màn hình\" → mở thẳng YouTube / TikTok Live và chạm từ ngay trên khung nổi.",
                     color = Color(0xFF7D8798),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center
@@ -1095,8 +1155,10 @@ fun InteractiveSubtitleBox(
     modifier: Modifier = Modifier
 ) {
     val styledTokens = remember(stableEnglish, liveTailEnglish) {
-        val stable = tokenizeSentence(stableEnglish).map { StyledWordToken(it, isLiveTail = false) }
-        val tail = tokenizeSentence(liveTailEnglish).map { StyledWordToken(it, isLiveTail = true) }
+        val stable = SharedWordDictionary.tokenizeSentence(stableEnglish)
+            .map { StyledWordToken(it, isLiveTail = false) }
+        val tail = SharedWordDictionary.tokenizeSentence(liveTailEnglish)
+            .map { StyledWordToken(it, isLiveTail = true) }
         stable + tail
     }
 
@@ -1174,7 +1236,7 @@ fun InteractiveSubtitleBox(
                         )
 
                         if (isSelected) {
-                            val dictEntry = lookupDemoWord(token.lookupKey, demoDictionary)
+                            val dictEntry = SharedWordDictionary.lookupWord(token.lookupKey)
                             var mlMeaning by remember(token.lookupKey, modelStatus) {
                                 mutableStateOf(wordTranslationCache[token.lookupKey])
                             }
