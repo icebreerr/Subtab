@@ -25,10 +25,17 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.yourname.subtap.MainActivity
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.math.log10
 import kotlin.math.sqrt
@@ -36,6 +43,7 @@ import kotlin.math.sqrt
 data class AudioCaptureState(
     val isCapturing: Boolean = false,
     val activeSampleRate: Int = 0,
+    val lastSampleRate: Int = 0,
     val currentDb: Float = -60f,
     val normalizedLevel: Float = 0f,
     val peakDb: Float = -60f,
@@ -43,13 +51,28 @@ data class AudioCaptureState(
     val elapsedSeconds: Int = 0,
     val recentLevels: List<Float> = emptyList(),
     val statusMessage: String = "Chưa bật thu âm nội bộ",
+    val sttStatus: String = "Chưa bật nhận diện giọng nói",
     val errorMessage: String? = null
 )
 
-/** Kênh trạng thái chung giữa AudioCaptureService và giao diện Compose. */
+/** Kênh trạng thái và luồng chữ nhận diện chung giữa AudioCaptureService và giao diện Compose. */
 object AudioCaptureHub {
     private val _state = MutableStateFlow(AudioCaptureState())
     val state: StateFlow<AudioCaptureState> = _state.asStateFlow()
+
+    private val _speechEvents = MutableSharedFlow<SpeechEvent>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val speechEvents: SharedFlow<SpeechEvent> = _speechEvents.asSharedFlow()
+
+    fun emitSpeech(event: SpeechEvent) {
+        _speechEvents.tryEmit(event)
+    }
+
+    fun setSttStatus(text: String) {
+        _state.update { it.copy(sttStatus = text) }
+    }
 
     fun setMessage(message: String) {
         _state.update { it.copy(statusMessage = message, errorMessage = null) }
@@ -69,6 +92,7 @@ object AudioCaptureHub {
         _state.value = AudioCaptureState(
             isCapturing = true,
             statusMessage = "Đang khởi tạo luồng thu âm nội bộ...",
+            sttStatus = "Đang kiểm tra mô hình Vosk...",
             errorMessage = null
         )
     }
@@ -90,6 +114,7 @@ object AudioCaptureHub {
             prev.copy(
                 isCapturing = true,
                 activeSampleRate = sampleRate,
+                lastSampleRate = sampleRate,
                 currentDb = db,
                 normalizedLevel = level,
                 peakDb = newPeak,
@@ -104,10 +129,11 @@ object AudioCaptureHub {
 
     fun markStopped(message: String? = null) {
         _state.update { prev ->
+            val rateNote = if (prev.lastSampleRate > 0) " (${prev.lastSampleRate} Hz)" else ""
             val finalMessage = message ?: if (prev.hasDetectedAudio) {
-                "Đã dừng • Đỉnh vừa thu: ${prev.peakDb.toInt()} dB"
+                "Đã dừng$rateNote • Đỉnh vừa thu: ${prev.peakDb.toInt()} dB"
             } else {
-                "Đã dừng • Chưa ghi nhận âm thanh nào"
+                "Đã dừng$rateNote • Chưa ghi nhận âm thanh nào"
             }
             prev.copy(
                 isCapturing = false,
@@ -119,6 +145,90 @@ object AudioCaptureHub {
     }
 }
 
+/** Đưa luồng PCM bất kỳ tần số nào về chuẩn 16 kHz, 16-bit mono little-endian cho Vosk. */
+private class PcmResamplerTo16k(private val srcRate: Int) {
+    private var remainderCount = 0
+    private val remainder = IntArray(3)
+    private var phase = 0.0
+    private var lastSample = 0.0
+    private val step = srcRate.toDouble() / 16000.0
+
+    fun toLittleEndian16k(input: ShortArray, inputCount: Int): ByteArray {
+        if (inputCount <= 0) return ByteArray(0)
+        return when (srcRate) {
+            16000 -> shortsToBytes(input, inputCount)
+            48000 -> downsample48To16(input, inputCount)
+            else -> resampleLinear(input, inputCount)
+        }
+    }
+
+    private fun downsample48To16(input: ShortArray, inputCount: Int): ByteArray {
+        val totalSamples = remainderCount + inputCount
+        val outCount = totalSamples / 3
+        val outBytes = ByteArray(outCount * 2)
+
+        var idx = 0
+        var rIdx = 0
+        var outIdx = 0
+
+        fun nextSample(): Int {
+            return if (rIdx < remainderCount) {
+                remainder[rIdx++]
+            } else {
+                input[idx++].toInt()
+            }
+        }
+
+        while (outIdx < outCount) {
+            val avg = (nextSample() + nextSample() + nextSample()) / 3
+            val clamped = avg.coerceIn(-32768, 32767)
+            outBytes[outIdx * 2] = (clamped and 0xFF).toByte()
+            outBytes[outIdx * 2 + 1] = ((clamped ushr 8) and 0xFF).toByte()
+            outIdx++
+        }
+
+        var left = 0
+        while (idx < inputCount && left < 3) {
+            remainder[left++] = input[idx++].toInt()
+        }
+        remainderCount = left
+        return outBytes
+    }
+
+    private fun resampleLinear(input: ShortArray, inputCount: Int): ByteArray {
+        val estimatedOut = ((inputCount / step).toInt() + 2).coerceAtLeast(1)
+        val tempOut = ShortArray(estimatedOut)
+        var outLen = 0
+        var pos = phase
+
+        while (pos < inputCount) {
+            val idx0 = pos.toInt()
+            val frac = pos - idx0
+            val s0 = if (idx0 == 0) lastSample else input[idx0 - 1].toDouble()
+            val s1 = input[idx0].toDouble()
+            val interpolated = s0 + (s1 - s0) * frac
+            if (outLen < tempOut.size) {
+                tempOut[outLen++] = interpolated.toInt().coerceIn(-32768, 32767).toShort()
+            }
+            pos += step
+        }
+
+        phase = pos - inputCount
+        lastSample = input[inputCount - 1].toDouble()
+        return shortsToBytes(tempOut, outLen)
+    }
+
+    private fun shortsToBytes(samples: ShortArray, count: Int): ByteArray {
+        val out = ByteArray(count * 2)
+        for (i in 0 until count) {
+            val v = samples[i].toInt()
+            out[i * 2] = (v and 0xFF).toByte()
+            out[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+}
+
 class AudioCaptureService : Service() {
 
     private var mediaProjection: MediaProjection? = null
@@ -126,7 +236,12 @@ class AudioCaptureService : Service() {
     private var activeRecord: AudioRecord? = null
     @Volatile
     private var isCapturing = false
+    @Volatile
+    private var sessionCounter = 0L
+
     private var captureThread: Thread? = null
+    private var sttThread: Thread? = null
+    private val sttQueue = ArrayBlockingQueue<ByteArray>(50)
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -192,7 +307,6 @@ class AudioCaptureService : Service() {
             return
         }
 
-        // Bắt buộc gọi startForeground(mediaProjection) TRƯỚC khi gọi getMediaProjection trên Android 14+
         try {
             val notification = buildNotification("Đang chuẩn bị thu âm nội bộ...")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -230,19 +344,82 @@ class AudioCaptureService : Service() {
             return
         }
 
+        val mySession = ++sessionCounter
         mediaProjection = projection
         projection.registerCallback(projectionCallback, mainHandler)
 
+        sttQueue.clear()
         isCapturing = true
         AudioCaptureHub.markStarting()
 
+        val modelDir = VoskModelManager.resolveModelDir(applicationContext)
+        if (modelDir != null) {
+            sttThread = thread(start = true, name = "SubTapVoskStt") {
+                runSttLoop(modelDir, mySession)
+            }
+        } else {
+            AudioCaptureHub.setSttStatus("Chưa tải mô hình Vosk EN — đang chỉ đo âm lượng")
+        }
+
+        val useStt = modelDir != null
         captureThread = thread(start = true, name = "SubTapAudioCapture") {
-            runCaptureLoop(projection)
+            runCaptureLoop(projection, mySession, useStt)
+        }
+    }
+
+    private fun runSttLoop(modelDir: File, mySession: Long) {
+        if (sessionCounter == mySession) {
+            AudioCaptureHub.setSttStatus("Đang nạp mô hình Vosk EN...")
+        }
+        val recognizer = try {
+            VoskStreamRecognizer(modelDir)
+        } catch (e: Exception) {
+            if (sessionCounter == mySession) {
+                AudioCaptureHub.setSttStatus(
+                    "Lỗi nạp mô hình Vosk: ${e.localizedMessage ?: "không rõ"}"
+                )
+            }
+            return
+        }
+
+        try {
+            if (sessionCounter == mySession) {
+                AudioCaptureHub.setSttStatus("Đang nhận diện giọng nói tiếng Anh trực tiếp")
+            }
+            while ((isCapturing && sessionCounter == mySession) || sttQueue.isNotEmpty()) {
+                val chunk = sttQueue.poll(120L, TimeUnit.MILLISECONDS) ?: continue
+                if (chunk.isEmpty()) {
+                    if (!isCapturing || sessionCounter != mySession) break
+                    continue
+                }
+                recognizer.processPcm16k(chunk) { event ->
+                    AudioCaptureHub.emitSpeech(event)
+                }
+            }
+            // Chốt nốt các từ cuối cùng ngay trước khi bấm Dừng
+            recognizer.flush { event ->
+                AudioCaptureHub.emitSpeech(event)
+            }
+            if (sessionCounter == mySession && !isCapturing) {
+                AudioCaptureHub.setSttStatus("Đã dừng nhận diện • Đã chốt các từ cuối")
+            }
+        } catch (e: Exception) {
+            if (sessionCounter == mySession) {
+                AudioCaptureHub.setSttStatus(
+                    "Lỗi nhận diện Vosk: ${e.localizedMessage ?: "bị gián đoạn"}"
+                )
+            }
+        } finally {
+            recognizer.close()
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun runCaptureLoop(projection: MediaProjection) {
+    private fun runCaptureLoop(
+        projection: MediaProjection,
+        mySession: Long,
+        feedToStt: Boolean
+    ) {
         val config = try {
             AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -257,7 +434,6 @@ class AudioCaptureService : Service() {
             return
         }
 
-        // Ưu tiên 16 kHz (chuẩn đầu vào cho Vosk/Whisper ở Chặng 4); nếu HAL máy từ chối thì fallback 48 kHz
         val chosen = tryCreateAudioRecord(config, 16000) ?: tryCreateAudioRecord(config, 48000)
         if (chosen == null) {
             mainHandler.post {
@@ -270,6 +446,7 @@ class AudioCaptureService : Service() {
         }
 
         val (record, sampleRate) = chosen
+        val resampler = PcmResamplerTo16k(sampleRate)
         activeRecord = record
 
         try {
@@ -282,13 +459,13 @@ class AudioCaptureService : Service() {
                 return
             }
 
-            // Đọc từng mảnh ~100 ms để thanh âm lượng mượt (~10 lần/giây)
+            // Đọc từng mảnh ~100 ms để phụ đề streaming mượt và phản hồi nhanh
             val chunkShorts = ShortArray(sampleRate / 10)
             val startTimeMs = System.currentTimeMillis()
             var lastNotificationSec = -1
             var maxDbInWindow = -60f
 
-            while (isCapturing) {
+            while (isCapturing && sessionCounter == mySession) {
                 val readCount = record.read(
                     chunkShorts,
                     0,
@@ -296,7 +473,16 @@ class AudioCaptureService : Service() {
                     AudioRecord.READ_BLOCKING
                 )
                 if (readCount > 0) {
-                    // Chặng 4 sẽ đẩy luồng PCM 16 kHz này thẳng sang Vosk Recognizer
+                    if (feedToStt) {
+                        val pcm16k = resampler.toLittleEndian16k(chunkShorts, readCount)
+                        if (pcm16k.isNotEmpty()) {
+                            if (sttQueue.remainingCapacity() == 0) {
+                                sttQueue.poll()
+                            }
+                            sttQueue.offer(pcm16k)
+                        }
+                    }
+
                     var sumSq = 0.0
                     for (i in 0 until readCount) {
                         val normalizedSample = chunkShorts[i].toDouble() / 32768.0
@@ -321,14 +507,16 @@ class AudioCaptureService : Service() {
 
                     if (elapsedSec != lastNotificationSec) {
                         lastNotificationSec = elapsedSec
-                        val noteText = if (maxDbInWindow > -45f) {
+                        val noteText = if (feedToStt) {
+                            "Đang nghe & dịch Live (${elapsedSec}s) • Đỉnh: ${maxDbInWindow.toInt()} dB"
+                        } else if (maxDbInWindow > -45f) {
                             "Đang thu âm ($sampleRate Hz) • Đỉnh: ${maxDbInWindow.toInt()} dB"
                         } else {
                             "Đang nghe âm thanh từ app khác (${elapsedSec}s)..."
                         }
                         updateNotification(noteText)
                     }
-                } else if (readCount < 0 && isCapturing) {
+                } else if (readCount < 0 && isCapturing && sessionCounter == mySession) {
                     mainHandler.post {
                         AudioCaptureHub.setError("Luồng AudioRecord bị gián đoạn (mã lỗi $readCount).")
                         stopCapture()
@@ -337,7 +525,7 @@ class AudioCaptureService : Service() {
                 }
             }
         } catch (e: Exception) {
-            if (isCapturing) {
+            if (isCapturing && sessionCounter == mySession) {
                 mainHandler.post {
                     AudioCaptureHub.setError("Lỗi khi đọc âm thanh: ${e.localizedMessage ?: "không rõ"}")
                     stopCapture()
@@ -391,6 +579,7 @@ class AudioCaptureService : Service() {
     private fun stopCapture(customMessage: String? = null) {
         val wasCapturing = isCapturing
         isCapturing = false
+        sttQueue.offer(ByteArray(0))
 
         runCatching { activeRecord?.stop() }
         activeRecord = null
@@ -452,12 +641,12 @@ class AudioCaptureService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("SubTap đang thu âm nội bộ")
+            .setContentTitle("SubTap đang nghe & dịch nội bộ")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
-            .addAction(android.R.drawable.ic_media_pause, "Dừng thu", stopPending)
+            .addAction(android.R.drawable.ic_media_pause, "Dừng", stopPending)
             .build()
     }
 
