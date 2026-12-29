@@ -13,10 +13,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -25,16 +31,26 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.yourname.subtap.MainActivity
 import com.yourname.subtap.data.VocabRepository
+import com.yourname.subtap.overlay.BilingualChatItem
 import com.yourname.subtap.overlay.OverlaySubtitleController
+import com.yourname.subtap.overlay.ZaloBilingualOverlayController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -42,14 +58,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.log10
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+enum class CaptureMode {
+    LIVE_SUB,
+    ZALO_SCREEN
+}
 
 data class TranscriptHistoryItem(
     val id: Long,
@@ -59,6 +86,7 @@ data class TranscriptHistoryItem(
 
 data class AudioCaptureState(
     val isCapturing: Boolean = false,
+    val activeMode: CaptureMode = CaptureMode.LIVE_SUB,
     val isOverlayVisible: Boolean = false,
     val activeSampleRate: Int = 0,
     val lastSampleRate: Int = 0,
@@ -68,10 +96,20 @@ data class AudioCaptureState(
     val hasDetectedAudio: Boolean = false,
     val elapsedSeconds: Int = 0,
     val recentLevels: List<Float> = emptyList(),
-    val statusMessage: String = "Chưa bật thu âm nội bộ",
+    val statusMessage: String = "Chưa bật thu âm / quét màn hình",
     val sttStatus: String = "Chưa bật nhận diện giọng nói",
     val errorMessage: String? = null
 )
+
+private suspend fun Task<Text>.awaitOcrText(): Text = suspendCancellableCoroutine { cont ->
+    addOnSuccessListener { result ->
+        if (cont.isActive) cont.resume(result)
+    }
+    addOnFailureListener { e ->
+        if (cont.isActive) cont.resumeWithException(e)
+    }
+    addOnCanceledListener { if (cont.isActive) cont.cancel() }
+}
 
 object AudioCaptureHub {
     private val _state = MutableStateFlow(AudioCaptureState())
@@ -141,12 +179,21 @@ object AudioCaptureHub {
         }
     }
 
-    fun markStarting() {
+    fun markStarting(mode: CaptureMode) {
         _state.value = AudioCaptureState(
             isCapturing = true,
+            activeMode = mode,
             isOverlayVisible = false,
-            statusMessage = "Đang khởi tạo luồng thu âm nội bộ...",
-            sttStatus = "Đang kiểm tra mô hình Vosk...",
+            statusMessage = if (mode == CaptureMode.ZALO_SCREEN) {
+                "Đang quét & dịch tin nhắn Zalo tự động..."
+            } else {
+                "Đang khởi tạo luồng thu âm nội bộ..."
+            },
+            sttStatus = if (mode == CaptureMode.ZALO_SCREEN) {
+                "Chế độ dịch màn hình Zalo (OCR offline)"
+            } else {
+                "Đang kiểm tra mô hình Vosk..."
+            },
             errorMessage = null
         )
     }
@@ -181,13 +228,33 @@ object AudioCaptureHub {
         }
     }
 
+    fun updateZaloScanStatus(messageCount: Int, elapsedSeconds: Int) {
+        _state.update { prev ->
+            prev.copy(
+                isCapturing = true,
+                activeMode = CaptureMode.ZALO_SCREEN,
+                elapsedSeconds = elapsedSeconds,
+                statusMessage = if (messageCount > 0) {
+                    "Đang dịch $messageCount tin nhắn Zalo (${elapsedSeconds}s)"
+                } else {
+                    "Đang chờ bạn mở đoạn chat Zalo (${elapsedSeconds}s)..."
+                },
+                errorMessage = null
+            )
+        }
+    }
+
     fun markStopped(message: String? = null) {
         _state.update { prev ->
-            val rateNote = if (prev.lastSampleRate > 0) " (${prev.lastSampleRate} Hz)" else ""
-            val finalMessage = message ?: if (prev.hasDetectedAudio) {
-                "Đã dừng$rateNote • Đỉnh vừa thu: ${prev.peakDb.toInt()} dB"
+            val finalMessage = message ?: if (prev.activeMode == CaptureMode.ZALO_SCREEN) {
+                "Đã dừng dịch tin nhắn Zalo"
             } else {
-                "Đã dừng$rateNote • Chưa ghi nhận âm thanh nào"
+                val rateNote = if (prev.lastSampleRate > 0) " (${prev.lastSampleRate} Hz)" else ""
+                if (prev.hasDetectedAudio) {
+                    "Đã dừng$rateNote • Đỉnh vừa thu: ${prev.peakDb.toInt()} dB"
+                } else {
+                    "Đã dừng$rateNote • Chưa ghi nhận âm thanh nào"
+                }
             }
             prev.copy(
                 isCapturing = false,
@@ -226,11 +293,7 @@ private class PcmResamplerTo16k(private val srcRate: Int) {
         var outIdx = 0
 
         fun nextSample(): Int {
-            return if (rIdx < remainderCount) {
-                remainder[rIdx++]
-            } else {
-                input[idx++].toInt()
-            }
+            return if (rIdx < remainderCount) remainder[rIdx++] else input[idx++].toInt()
         }
 
         while (outIdx < outCount) {
@@ -291,11 +354,19 @@ class AudioCaptureService : Service() {
     @Volatile
     private var isCapturing = false
     @Volatile
+    private var activeMode = CaptureMode.LIVE_SUB
+    @Volatile
     private var sessionCounter = 0L
 
     private var captureThread: Thread? = null
     private var sttThread: Thread? = null
     private val sttQueue = ArrayBlockingQueue<ByteArray>(50)
+
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var zaloScanJob: Job? = null
+    @Volatile
+    private var isZaloPaused = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -303,7 +374,12 @@ class AudioCaptureService : Service() {
     private lateinit var translator: OfflineEnViTranslator
     private lateinit var liveController: LiveSubtitleController
     private lateinit var overlayController: OverlaySubtitleController
+    private lateinit var zaloOverlayController: ZaloBilingualOverlayController
+    private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
     private val wordCache = mutableMapOf<String, String>()
+    private val viToEnCache = LinkedHashMap<String, String>()
+    private val enToViCache = LinkedHashMap<String, String>()
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
@@ -311,7 +387,7 @@ class AudioCaptureService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            stopCapture("Hệ thống hoặc người dùng đã dừng chia sẻ âm thanh.")
+            stopCapture("Hệ thống hoặc người dùng đã dừng chia sẻ màn hình.")
         }
     }
 
@@ -361,34 +437,37 @@ class AudioCaptureService : Service() {
                     }
                 }
             },
-            onSpeakWord = { word ->
-                if (isTtsReady && word.isNotBlank()) {
-                    tts?.speak(word, TextToSpeech.QUEUE_FLUSH, null, "subtap_overlay_word")
-                }
-            },
-            onToggleSaveWord = { item ->
-                VocabRepository.toggleSave(applicationContext, item)
-            },
-            isWordSaved = { key ->
-                VocabRepository.isSaved(key)
-            },
+            onSpeakWord = { word -> speakEnglish(word) },
+            onToggleSaveWord = { item -> VocabRepository.toggleSave(applicationContext, item) },
+            isWordSaved = { key -> VocabRepository.isSaved(key) },
             onTogglePause = {
                 liveController.setManualPaused(!liveController.uiState.value.isManuallyPaused)
             },
-            onCloseAndStop = {
-                stopCapture()
-            }
+            onCloseAndStop = { stopCapture() }
+        )
+
+        zaloOverlayController = ZaloBilingualOverlayController(
+            context = applicationContext,
+            onSpeakEnglish = { text -> speakEnglish(text) },
+            onTogglePause = {
+                isZaloPaused = !isZaloPaused
+                zaloOverlayController.setPaused(isZaloPaused)
+            },
+            onCloseAndStop = { stopCapture() }
         )
 
         serviceScope.launch {
             liveController.uiState.collect { state ->
                 AudioCaptureHub.updateLiveSubtitle(state)
-                overlayController.renderSubtitle(state)
+                if (activeMode == CaptureMode.LIVE_SUB) {
+                    overlayController.renderSubtitle(state)
+                }
             }
         }
 
         serviceScope.launch {
             AudioCaptureHub.speechEvents.collect { event ->
+                if (activeMode != CaptureMode.LIVE_SUB) return@collect
                 when (event) {
                     is SpeechEvent.Partial -> liveController.onPartialSpeech(event.text)
                     is SpeechEvent.Final -> {
@@ -408,10 +487,19 @@ class AudioCaptureService : Service() {
         }
     }
 
+    private fun speakEnglish(text: String) {
+        if (isTtsReady && text.isNotBlank()) {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "subtap_service_tts")
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (::overlayController.isInitialized) {
             overlayController.onConfigurationChanged()
+        }
+        if (::zaloOverlayController.isInitialized) {
+            zaloOverlayController.onConfigurationChanged()
         }
     }
 
@@ -423,18 +511,28 @@ class AudioCaptureService : Service() {
             }
             ACTION_TOGGLE_OVERLAY -> {
                 if (isCapturing) {
-                    if (overlayController.isVisible) {
-                        overlayController.hide()
-                        AudioCaptureHub.setOverlayVisible(false)
-                    } else if (Settings.canDrawOverlays(this)) {
-                        overlayController.show()
-                        AudioCaptureHub.setOverlayVisible(overlayController.isVisible)
+                    if (activeMode == CaptureMode.ZALO_SCREEN) {
+                        if (zaloOverlayController.isVisible) {
+                            zaloOverlayController.hide()
+                            AudioCaptureHub.setOverlayVisible(false)
+                        } else if (Settings.canDrawOverlays(this)) {
+                            zaloOverlayController.show()
+                            AudioCaptureHub.setOverlayVisible(zaloOverlayController.isVisible)
+                        }
+                    } else {
+                        if (overlayController.isVisible) {
+                            overlayController.hide()
+                            AudioCaptureHub.setOverlayVisible(false)
+                        } else if (Settings.canDrawOverlays(this)) {
+                            overlayController.show()
+                            AudioCaptureHub.setOverlayVisible(overlayController.isVisible)
+                        }
                     }
                 }
                 return START_NOT_STICKY
             }
             ACTION_SET_PAUSED -> {
-                if (isCapturing) {
+                if (isCapturing && activeMode == CaptureMode.LIVE_SUB) {
                     val paused = intent.getBooleanExtra(EXTRA_PAUSED, false)
                     liveController.setManualPaused(paused)
                 }
@@ -443,6 +541,9 @@ class AudioCaptureService : Service() {
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val showOverlay = intent.getBooleanExtra(EXTRA_SHOW_OVERLAY, true)
+                val modeName = intent.getStringExtra(EXTRA_MODE) ?: CaptureMode.LIVE_SUB.name
+                val mode = runCatching { CaptureMode.valueOf(modeName) }.getOrDefault(CaptureMode.LIVE_SUB)
+
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
@@ -451,12 +552,12 @@ class AudioCaptureService : Service() {
                 }
 
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
-                    AudioCaptureHub.setError("Không nhận được quyền thu âm nội bộ từ hệ thống.")
+                    AudioCaptureHub.setError("Không nhận được quyền chia sẻ màn hình từ hệ thống.")
                     stopSelf()
                     return START_NOT_STICKY
                 }
 
-                startCapture(resultCode, resultData, showOverlay)
+                startCapture(resultCode, resultData, showOverlay, mode)
             }
         }
         return START_NOT_STICKY
@@ -467,23 +568,37 @@ class AudioCaptureService : Service() {
         super.onDestroy()
     }
 
-    private fun startCapture(resultCode: Int, resultData: Intent, showOverlay: Boolean) {
+    private fun startCapture(
+        resultCode: Int,
+        resultData: Intent,
+        showOverlay: Boolean,
+        mode: CaptureMode
+    ) {
         if (isCapturing) {
             stopActiveStreamsOnly()
+            overlayController.hide()
+            zaloOverlayController.hide()
         }
 
-        val hasAudioPermission = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasAudioPermission) {
-            AudioCaptureHub.setError("Thiếu quyền Ghi âm (micro) để bật thu âm nội bộ.")
-            stopSelf()
-            return
+        if (mode == CaptureMode.LIVE_SUB) {
+            val hasAudioPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasAudioPermission) {
+                AudioCaptureHub.setError("Thiếu quyền Ghi âm (micro) để bật thu âm nội bộ.")
+                stopSelf()
+                return
+            }
         }
 
         try {
-            val notification = buildNotification("Đang chuẩn bị nghe & dịch nội bộ...")
+            val initialTitle = if (mode == CaptureMode.ZALO_SCREEN) {
+                "Đang bật dịch song ngữ Zalo..."
+            } else {
+                "Đang chuẩn bị nghe & dịch nội bộ..."
+            }
+            val notification = buildNotification(initialTitle, mode)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -520,15 +635,277 @@ class AudioCaptureService : Service() {
         }
 
         val mySession = ++sessionCounter
+        activeMode = mode
         mediaProjection = projection
         projection.registerCallback(projectionCallback, mainHandler)
 
+        serviceScope.launch { translator.ensureModelDownloaded() }
+        isCapturing = true
+        AudioCaptureHub.markStarting(mode)
+
+        if (mode == CaptureMode.ZALO_SCREEN) {
+            startZaloScreenPipeline(projection, mySession)
+        } else {
+            startLiveSubPipeline(projection, mySession, showOverlay)
+        }
+    }
+
+    // ==================== CHẾ ĐỘ 1: DỊCH ZALO SONG NGỮ (KHÔNG CẦN TRỢ NĂNG) ====================
+
+    @SuppressLint("WrongConstant")
+    private fun startZaloScreenPipeline(projection: MediaProjection, mySession: Long) {
+        if (!Settings.canDrawOverlays(this)) {
+            AudioCaptureHub.setError("Cần bật quyền Hiển thị trên ứng dụng khác (Overlay) để hiện bảng dịch Zalo.")
+            stopCapture()
+            return
+        }
+
+        val (screenW, screenH) = getScreenSize()
+        val scale = if (screenW > 720) 720f / screenW else 1f
+        val capW = (screenW * scale).roundToInt().coerceAtLeast(360)
+        val capH = (screenH * scale).roundToInt().coerceAtLeast(640)
+        val capDpi = (resources.displayMetrics.densityDpi * scale).roundToInt().coerceAtLeast(160)
+
+        val reader = try {
+            ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        } catch (e: Exception) {
+            AudioCaptureHub.setError("Không khởi tạo được bộ đọc màn hình: ${e.localizedMessage}")
+            stopCapture()
+            return
+        }
+
+        val display = try {
+            projection.createVirtualDisplay(
+                "SubTapZaloScan",
+                capW,
+                capH,
+                capDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                mainHandler
+            )
+        } catch (e: Exception) {
+            runCatching { reader.close() }
+            AudioCaptureHub.setError("Không tạo được màn hình ảo quét chữ: ${e.localizedMessage}")
+            stopCapture()
+            return
+        }
+
+        imageReader = reader
+        virtualDisplay = display
+        isZaloPaused = false
+        zaloOverlayController.setPaused(false)
+        zaloOverlayController.renderItems(emptyList())
+        zaloOverlayController.show()
+        AudioCaptureHub.setOverlayVisible(true)
+
+        val startTimeMs = System.currentTimeMillis()
+        var lastSignature = ""
+
+        zaloScanJob?.cancel()
+        zaloScanJob = serviceScope.launch {
+            while (isActive && isCapturing && sessionCounter == mySession && activeMode == CaptureMode.ZALO_SCREEN) {
+                delay(1100L)
+                if (!isCapturing || sessionCounter != mySession) break
+                if (isZaloPaused) continue
+
+                val elapsedSec = ((System.currentTimeMillis() - startTimeMs) / 1000L).toInt()
+                val overlayScreenRect = zaloOverlayController.getOverlayBoundsOnScreen()
+
+                val bitmap = withContext(Dispatchers.Default) {
+                    grabLatestBitmap(reader, capW, capH)
+                } ?: continue
+
+                val extractedBlocks = try {
+                    withContext(Dispatchers.Default) {
+                        extractChatBlocksFromBitmap(
+                            bitmap = bitmap,
+                            capW = capW,
+                            capH = capH,
+                            screenW = screenW,
+                            screenH = screenH,
+                            overlayScreenRect = overlayScreenRect
+                        )
+                    }
+                } catch (_: Exception) {
+                    emptyList()
+                } finally {
+                    bitmap.recycle()
+                }
+
+                if (!isCapturing || sessionCounter != mySession) break
+
+                val signature = extractedBlocks.joinToString("|")
+                if (signature == lastSignature) {
+                    AudioCaptureHub.updateZaloScanStatus(extractedBlocks.size, elapsedSec)
+                    continue
+                }
+
+                if (extractedBlocks.isEmpty()) {
+                    lastSignature = ""
+                    AudioCaptureHub.updateZaloScanStatus(0, elapsedSec)
+                    continue
+                }
+
+                if (translator.modelStatus.value !is ModelStatus.Ready) {
+                    translator.ensureModelDownloaded()
+                }
+
+                val translatedItems = buildList {
+                    for (blockText in extractedBlocks) {
+                        val isPureEn = isClearlyEnglishBlock(blockText)
+                        val translated = if (isPureEn) {
+                            enToViCache[blockText] ?: translator.translate(blockText).also { res ->
+                                if (res.isNotBlank()) putBoundedCache(enToViCache, blockText, res)
+                            }
+                        } else {
+                            viToEnCache[blockText] ?: translator.translateViToEn(blockText).also { res ->
+                                if (res.isNotBlank()) putBoundedCache(viToEnCache, blockText, res)
+                            }
+                        }
+                        if (translated.isNotBlank()) {
+                            add(
+                                BilingualChatItem(
+                                    id = blockText,
+                                    original = blockText,
+                                    translated = translated,
+                                    isViToEn = !isPureEn
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if (!isCapturing || sessionCounter != mySession) break
+                lastSignature = signature
+                zaloOverlayController.renderItems(translatedItems)
+                AudioCaptureHub.updateZaloScanStatus(translatedItems.size, elapsedSec)
+                updateNotification(
+                    "Đang dịch ${translatedItems.size} tin nhắn Zalo (${elapsedSec}s)",
+                    CaptureMode.ZALO_SCREEN
+                )
+            }
+        }
+    }
+
+    private fun grabLatestBitmap(reader: ImageReader, width: Int, height: Int): Bitmap? {
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
+        return try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * width
+            val rawBmp = Bitmap.createBitmap(
+                width + rowPadding / pixelStride,
+                height,
+                Bitmap.Config.ARGB_8888
+            )
+            rawBmp.copyPixelsFromBuffer(buffer)
+            if (rowPadding > 0) {
+                val cropped = Bitmap.createBitmap(rawBmp, 0, 0, width, height)
+                rawBmp.recycle()
+                cropped
+            } else {
+                rawBmp
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { image.close() }
+        }
+    }
+
+    private suspend fun extractChatBlocksFromBitmap(
+        bitmap: Bitmap,
+        capW: Int,
+        capH: Int,
+        screenW: Int,
+        screenH: Int,
+        overlayScreenRect: Rect?
+    ): List<String> {
+        val ocrResult = textRecognizer.process(InputImage.fromBitmap(bitmap, 0)).awaitOcrText()
+        val scaleX = if (screenW > 0) capW.toFloat() / screenW else 1f
+        val scaleY = if (screenH > 0) capH.toFloat() / screenH else 1f
+
+        val scaledOverlay = overlayScreenRect?.let { r ->
+            Rect(
+                (r.left * scaleX).roundToInt() - 8,
+                (r.top * scaleY).roundToInt() - 8,
+                (r.right * scaleX).roundToInt() + 8,
+                (r.bottom * scaleY).roundToInt() + 8
+            )
+        }
+
+        val minY = (capH * 0.11f).roundToInt()
+        val maxY = (capH * 0.90f).roundToInt()
+
+        val candidates = mutableListOf<Pair<Int, String>>()
+
+        for (block in ocrResult.textBlocks) {
+            val box = block.boundingBox ?: continue
+            val centerY = box.centerY()
+            if (centerY < minY || centerY > maxY) continue
+            if (scaledOverlay != null && Rect.intersects(box, scaledOverlay)) continue
+
+            val cleaned = block.text
+                .replace('\n', ' ')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+            if (shouldIgnoreChatNoise(cleaned)) continue
+            candidates.add(box.top to cleaned)
+        }
+
+        return candidates
+            .sortedBy { it.first }
+            .map { it.second }
+            .distinct()
+            .takeLast(8)
+    }
+
+    private fun shouldIgnoreChatNoise(text: String): Boolean {
+        if (text.length < 2) return true
+        if (!text.any { it.isLetter() }) return true
+        if (TIME_OR_DATE_REGEX.matches(text)) return true
+
+        val lower = text.lowercase()
+        if (lower in ZALO_UI_NOISE) return true
+        if (lower.startsWith("đã xem") || lower.startsWith("da xem")) return true
+        if (lower.startsWith("đã nhận") || lower.startsWith("da nhan")) return true
+        if (lower.startsWith("hoạt động") || lower.startsWith("hoat dong")) return true
+        if (lower.startsWith("truy cập") || lower.startsWith("truy cap")) return true
+        if (lower.startsWith("nhập tin nhắn") || lower.startsWith("nhap tin nhan")) return true
+        if (lower.startsWith("subtap") || lower.startsWith("zalo song")) return true
+        return false
+    }
+
+    private fun isClearlyEnglishBlock(text: String): Boolean {
+        if (VIETNAMESE_DIACRITIC_REGEX.containsMatchIn(text)) return false
+        val words = text.lowercase().split(Regex("[^a-z']+")).filter { it.length >= 2 }
+        if (words.size < 3) return false
+        val enHits = words.count { it in COMMON_ENGLISH_WORDS }
+        return enHits >= 2 && (enHits.toFloat() / words.size) >= 0.45f
+    }
+
+    private fun putBoundedCache(map: LinkedHashMap<String, String>, key: String, value: String) {
+        if (map.size >= 150) {
+            val firstKey = map.entries.firstOrNull()?.key
+            if (firstKey != null) map.remove(firstKey)
+        }
+        map[key] = value
+    }
+
+    // ==================== CHẾ ĐỘ 2: LIVE SUB (NGHE DỊCH LIVESTREAM) ====================
+
+    private fun startLiveSubPipeline(
+        projection: MediaProjection,
+        mySession: Long,
+        showOverlay: Boolean
+    ) {
         sttQueue.clear()
         liveController.reset()
-        serviceScope.launch { translator.ensureModelDownloaded() }
-
-        isCapturing = true
-        AudioCaptureHub.markStarting()
 
         if (showOverlay && Settings.canDrawOverlays(this)) {
             overlayController.show()
@@ -703,7 +1080,7 @@ class AudioCaptureService : Service() {
                         } else {
                             "Đang nghe âm thanh từ app khác (${elapsedSec}s)..."
                         }
-                        updateNotification(noteText)
+                        updateNotification(noteText, CaptureMode.LIVE_SUB)
                     }
                 } else if (readCount < 0 && isCapturing && sessionCounter == mySession) {
                     mainHandler.post {
@@ -771,8 +1148,15 @@ class AudioCaptureService : Service() {
 
     private fun stopActiveStreamsOnly() {
         isCapturing = false
-        sttQueue.offer(ByteArray(0))
+        zaloScanJob?.cancel()
+        zaloScanJob = null
 
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { imageReader?.close() }
+        imageReader = null
+
+        sttQueue.offer(ByteArray(0))
         runCatching { activeRecord?.stop() }
         activeRecord = null
 
@@ -790,9 +1174,8 @@ class AudioCaptureService : Service() {
         val worker = sttThread
         stopActiveStreamsOnly()
 
-        if (::overlayController.isInitialized) {
-            overlayController.hide()
-        }
+        if (::overlayController.isInitialized) overlayController.hide()
+        if (::zaloOverlayController.isInitialized) zaloOverlayController.hide()
         AudioCaptureHub.setOverlayVisible(false)
 
         if (customMessage != null) {
@@ -829,16 +1212,25 @@ class AudioCaptureService : Service() {
         if (isCleanedUp) return
         isCleanedUp = true
         stopActiveStreamsOnly()
-        if (::overlayController.isInitialized) {
-            overlayController.hide()
-        }
+        if (::overlayController.isInitialized) overlayController.hide()
+        if (::zaloOverlayController.isInitialized) zaloOverlayController.hide()
         serviceScope.cancel()
+        runCatching { textRecognizer.close() }
         runCatching { tts?.stop() }
         runCatching { tts?.shutdown() }
         tts = null
         isTtsReady = false
-        if (::translator.isInitialized) {
-            translator.close()
+        if (::translator.isInitialized) translator.close()
+    }
+
+    private fun getScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
         }
     }
 
@@ -848,13 +1240,13 @@ class AudioCaptureService : Service() {
             "Thu âm & phụ đề nổi SubTap",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Hiển thị trạng thái khi SubTap đang nghe và dịch phụ đề nổi"
+            description = "Hiển thị trạng thái khi SubTap đang dịch Live hoặc dịch song ngữ Zalo"
         }
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(text: String, mode: CaptureMode): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -865,41 +1257,38 @@ class AudioCaptureService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val toggleOverlayIntent = Intent(this, AudioCaptureService::class.java).apply {
-            action = ACTION_TOGGLE_OVERLAY
-        }
         val toggleOverlayPending = PendingIntent.getService(
             this,
             2,
-            toggleOverlayIntent,
+            Intent(this, AudioCaptureService::class.java).apply { action = ACTION_TOGGLE_OVERLAY },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = Intent(this, AudioCaptureService::class.java).apply {
-            action = ACTION_STOP
-        }
         val stopPending = PendingIntent.getService(
             this,
             1,
-            stopIntent,
+            Intent(this, AudioCaptureService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val title = if (mode == CaptureMode.ZALO_SCREEN) "SubTap Zalo Song Ngữ" else "SubTap Live"
+        val toggleLabel = if (mode == CaptureMode.ZALO_SCREEN) "Ẩn/Hiện bảng" else "Ẩn/Hiện sub"
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("SubTap Live")
+            .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
-            .addAction(android.R.drawable.ic_menu_view, "Ẩn/Hiện sub", toggleOverlayPending)
+            .addAction(android.R.drawable.ic_menu_view, toggleLabel, toggleOverlayPending)
             .addAction(android.R.drawable.ic_media_pause, "Dừng", stopPending)
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotification(text: String, mode: CaptureMode) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(text))
+        manager.notify(NOTIFICATION_ID, buildNotification(text, mode))
     }
 
     companion object {
@@ -912,14 +1301,55 @@ class AudioCaptureService : Service() {
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_RESULT_DATA = "extra_result_data"
         private const val EXTRA_SHOW_OVERLAY = "extra_show_overlay"
+        private const val EXTRA_MODE = "extra_mode"
         private const val EXTRA_PAUSED = "extra_paused"
 
-        fun start(context: Context, resultCode: Int, data: Intent, showOverlay: Boolean) {
+        private val TIME_OR_DATE_REGEX = Regex(
+            "^\\d{1,2}[:/]\\d{2}(\\s*(am|pm|ch|sa))?(\\s+\\d{1,2}/\\d{1,2}(/\\d{2,4})?)?$",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val ZALO_UI_NOISE = setOf(
+            "hôm nay", "hom nay", "hôm qua", "hom qua", "tin nhắn", "tin nhan",
+            "đã xem", "da xem", "đã gửi", "da gui", "đã nhận", "da nhan",
+            "nhập tin nhắn", "nhap tin nhan", "gửi", "gui", "trả lời", "tra loi",
+            "chuyển tiếp", "chuyen tiep", "bình luận", "binh luan"
+        )
+
+        private val VIETNAMESE_DIACRITIC_REGEX = Regex(
+            "[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ" +
+                "ĂÂĐÊÔƠƯÀÁẢÃẠẰẮẲẴẶẦẤẨẪẬÈÉẺẼẸỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌỒỐỔỖỘỜỚỞỠỢÙÚỦŨỤỪỨỬỮỰỲÝỶỸỴ]"
+        )
+
+        private val COMMON_ENGLISH_WORDS = setOf(
+            "the", "and", "you", "that", "for", "with", "this", "have", "from",
+            "they", "would", "there", "their", "what", "about", "which", "when",
+            "make", "like", "just", "know", "take", "into", "your", "good",
+            "some", "could", "them", "other", "than", "then", "look", "only",
+            "come", "over", "think", "also", "back", "after", "work", "well",
+            "even", "want", "because", "these", "give", "most", "really", "very",
+            "hello", "thanks", "thank", "please", "sorry", "today", "tomorrow",
+            "are", "was", "were", "been", "not", "but", "can", "will", "how", "why"
+        )
+
+        fun startLiveSub(context: Context, resultCode: Int, data: Intent, showOverlay: Boolean) {
             val intent = Intent(context, AudioCaptureService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
                 putExtra(EXTRA_SHOW_OVERLAY, showOverlay)
+                putExtra(EXTRA_MODE, CaptureMode.LIVE_SUB.name)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startZaloScreen(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, AudioCaptureService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_SHOW_OVERLAY, true)
+                putExtra(EXTRA_MODE, CaptureMode.ZALO_SCREEN.name)
             }
             ContextCompat.startForegroundService(context, intent)
         }
