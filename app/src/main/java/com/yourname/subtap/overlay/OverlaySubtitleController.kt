@@ -23,6 +23,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.yourname.subtap.data.SavedVocabItem
 import com.yourname.subtap.data.SharedWordDictionary
 import com.yourname.subtap.data.WordEntry
 import com.yourname.subtap.engine.LiveSubtitleState
@@ -33,14 +34,14 @@ private data class WordSpanRange(
     val start: Int,
     val end: Int,
     val display: String,
-    val lookupKey: String
+    val lookupKey: String,
+    val isFromPreviousLine: Boolean
 )
 
 /**
  * Cửa sổ phụ đề nổi nhẹ (Native View trên WindowManager):
- * - Giữ FLAG_NOT_FOCUSABLE để người dùng vẫn cuộn/tua/dừng video bên dưới bình thường.
- * - Chạm từng từ để tô sáng, đóng băng câu và mở thẻ dịch + loa đọc TTS ngay trên video.
- * - Kéo dọc để đổi vị trí, chỉnh cỡ chữ A-/A+, độ mờ nền, tạm dừng và thu gọn thành viên thuốc.
+ * - Hiển thị câu tiếng Anh vừa nghe trước đó (màu xám sáng dịu) + câu đang nghe trực tiếp.
+ * - Chạm từng từ (ở cả câu trước lẫn câu hiện tại) để tra nghĩa, nghe phát âm và lưu vào sổ từ vựng.
  */
 class OverlaySubtitleController(
     context: Context,
@@ -48,6 +49,8 @@ class OverlaySubtitleController(
     private val onLookupEnd: () -> Unit,
     private val onTranslateWord: (word: String, onResult: (String?) -> Unit) -> Unit,
     private val onSpeakWord: (String) -> Unit,
+    private val onToggleSaveWord: (SavedVocabItem) -> Boolean,
+    private val isWordSaved: (String) -> Boolean,
     private val onTogglePause: () -> Unit,
     private val onCloseAndStop: () -> Unit
 ) {
@@ -64,11 +67,18 @@ class OverlaySubtitleController(
     private var isShowing = false
     private var isCollapsed = false
     private var currentState = LiveSubtitleState()
+    private var renderedPrevEnglish = ""
     private var renderedStable = ""
     private var renderedTail = ""
     private var wordSpans: List<WordSpanRange> = emptyList()
     private var selectedToken: WordSpanRange? = null
     private var activeLookupSeq = 0L
+
+    private var currentPopupWord = ""
+    private var currentPopupIpa = ""
+    private var currentPopupPos = ""
+    private var currentPopupMeaning = ""
+    private var currentPopupExample = ""
 
     private var params: WindowManager.LayoutParams? = null
     private lateinit var rootContainer: LinearLayout
@@ -86,6 +96,7 @@ class OverlaySubtitleController(
 
     private lateinit var wordTitleView: TextView
     private lateinit var wordSpeakBtn: TextView
+    private lateinit var wordSaveBtn: TextView
     private lateinit var wordMetaView: TextView
     private lateinit var wordSourceView: TextView
     private lateinit var wordMeaningView: TextView
@@ -107,7 +118,7 @@ class OverlaySubtitleController(
 
             isCollapsed = false
             val (screenW, screenH) = screenSize()
-            val initialY = if (savedPosY >= 0) savedPosY else (screenH * 0.62f).roundToInt()
+            val initialY = if (savedPosY >= 0) savedPosY else (screenH * 0.58f).roundToInt()
             val lp = WindowManager.LayoutParams(
                 expandedWidth(screenW),
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -183,8 +194,9 @@ class OverlaySubtitleController(
                 else -> ""
             }
 
-            // Khi thẻ dịch từ đang mở thì không vẽ đè câu tiếng Anh để tránh lệch từ đang chọn
+            // Khi thẻ dịch từ đang mở thì không vẽ đè 2 câu tiếng Anh để tránh lệch từ đang chọn
             if (selectedToken == null) {
+                renderedPrevEnglish = state.previousLine?.english.orEmpty()
                 renderedStable = state.stableEnglish
                 renderedTail = state.liveTailEnglish
                 renderEnglishSpans()
@@ -203,6 +215,7 @@ class OverlaySubtitleController(
                     else -> Color.parseColor("#EEF2F7")
                 }
             )
+            rootContainer.post { clampOverlayY() }
         }
     }
 
@@ -239,50 +252,25 @@ class OverlaySubtitleController(
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-        }
-
-        wordSpeakBtn = TextView(appContext).apply {
-            text = "🔊 Nghe"
-            setTextColor(Color.parseColor("#9EC5FE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-            background = roundedBox(Color.parseColor("#2B3345"), 8f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = dp(8)
-            }
-            setOnClickListener {
-                val wordToSpeak = selectedToken?.let { tok ->
-                    SharedWordDictionary.lookupWord(tok.lookupKey)?.word ?: tok.lookupKey
-                } ?: ""
-                if (wordToSpeak.isNotBlank()) onSpeakWord(wordToSpeak)
-            }
-        }
-
-        val wordSpacer = View(appContext).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val wordCloseBtn = TextView(appContext).apply {
             text = "✕"
             setTextColor(Color.parseColor("#BCC6D6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(10), dp(4), dp(6), dp(4))
+            setPadding(dp(10), dp(4), dp(4), dp(4))
             setOnClickListener { dismissWordCard(notifyEnd = true) }
         }
 
         wordHeader.addView(wordTitleView)
-        wordHeader.addView(wordSpeakBtn)
-        wordHeader.addView(wordSpacer)
         wordHeader.addView(wordCloseBtn)
 
         wordSourceView = TextView(appContext).apply {
             setTextColor(Color.parseColor("#7BE0A8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(typeface, Typeface.ITALIC)
-            setPadding(0, dp(3), 0, 0)
+            setPadding(0, dp(2), 0, 0)
         }
 
         wordMetaView = TextView(appContext).apply {
@@ -294,14 +282,70 @@ class OverlaySubtitleController(
 
         wordMeaningView = TextView(appContext).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             setPadding(0, dp(4), 0, 0)
         }
+
+        val wordActionRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        wordSpeakBtn = TextView(appContext).apply {
+            text = "🔊 Nghe"
+            setTextColor(Color.parseColor("#9EC5FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBox(Color.parseColor("#2B3345"), 8f)
+            setOnClickListener {
+                if (currentPopupWord.isNotBlank()) onSpeakWord(currentPopupWord)
+            }
+        }
+
+        wordSaveBtn = TextView(appContext).apply {
+            text = "⭐ Lưu vào sổ"
+            setTextColor(Color.parseColor("#FFE066"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBox(Color.parseColor("#2B3345"), 8f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener {
+                val tok = selectedToken ?: return@setOnClickListener
+                if (currentPopupMeaning.isBlank()) return@setOnClickListener
+                val savedNow = onToggleSaveWord(
+                    SavedVocabItem(
+                        id = tok.lookupKey,
+                        word = currentPopupWord.ifBlank { tok.lookupKey },
+                        ipa = currentPopupIpa,
+                        partOfSpeech = currentPopupPos,
+                        meaning = currentPopupMeaning,
+                        exampleSentence = currentPopupExample
+                    )
+                )
+                updateSaveButtonVisual(isSaved = savedNow, canSave = true)
+            }
+        }
+
+        wordActionRow.addView(wordSpeakBtn)
+        wordActionRow.addView(wordSaveBtn)
 
         wordCard.addView(wordHeader)
         wordCard.addView(wordSourceView)
         wordCard.addView(wordMetaView)
         wordCard.addView(wordMeaningView)
+        wordCard.addView(wordActionRow)
 
         // --- Hộp phụ đề chính ---
         subtitleCard = LinearLayout(appContext).apply {
@@ -407,8 +451,8 @@ class OverlaySubtitleController(
         englishTextView = TextView(appContext).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             setTextColor(Color.WHITE)
-            setLineSpacing(dpF(2f), 1.05f)
-            setPadding(dp(4), dp(2), dp(4), dp(4))
+            setLineSpacing(dpF(2f), 1.06f)
+            setPadding(dp(4), dp(2), dp(4), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -453,6 +497,26 @@ class OverlaySubtitleController(
         rootContainer.addView(miniPill)
 
         applyBackgroundAndTypography()
+    }
+
+    private fun updateSaveButtonVisual(isSaved: Boolean, canSave: Boolean) {
+        when {
+            !canSave -> {
+                wordSaveBtn.text = "Đang dịch..."
+                wordSaveBtn.setTextColor(Color.parseColor("#7D8798"))
+                wordSaveBtn.background = roundedBox(Color.parseColor("#232938"), 8f)
+            }
+            isSaved -> {
+                wordSaveBtn.text = "✓ Đã lưu"
+                wordSaveBtn.setTextColor(Color.parseColor("#7BE0A8"))
+                wordSaveBtn.background = roundedBox(Color.parseColor("#1D382B"), 8f)
+            }
+            else -> {
+                wordSaveBtn.text = "⭐ Lưu vào sổ"
+                wordSaveBtn.setTextColor(Color.parseColor("#FFE066"))
+                wordSaveBtn.background = roundedBox(Color.parseColor("#2B3345"), 8f)
+            }
+        }
     }
 
     private fun makeHeaderButton(
@@ -514,9 +578,10 @@ class OverlaySubtitleController(
     }
 
     private fun renderEnglishSpans() {
+        val prevTokens = SharedWordDictionary.tokenizeSentence(renderedPrevEnglish)
         val stableTokens = SharedWordDictionary.tokenizeSentence(renderedStable)
         val tailTokens = SharedWordDictionary.tokenizeSentence(renderedTail)
-        if (stableTokens.isEmpty() && tailTokens.isEmpty()) {
+        if (prevTokens.isEmpty() && stableTokens.isEmpty() && tailTokens.isEmpty()) {
             wordSpans = emptyList()
             englishTextView.text = "Đang lắng nghe giọng nói tiếng Anh..."
             englishTextView.setTextColor(Color.parseColor("#AAB4C4"))
@@ -527,9 +592,15 @@ class OverlaySubtitleController(
         val spans = mutableListOf<WordSpanRange>()
         val selected = selectedToken
 
-        fun appendTokens(tokens: List<com.yourname.subtap.data.WordToken>, isTail: Boolean) {
+        fun appendTokens(
+            tokens: List<com.yourname.subtap.data.WordToken>,
+            defaultColor: Int,
+            fromPreviousLine: Boolean
+        ) {
             for (token in tokens) {
-                if (builder.isNotEmpty()) builder.append(' ')
+                if (builder.isNotEmpty() && builder[builder.length - 1] != '\n') {
+                    builder.append(' ')
+                }
                 val start = builder.length
                 builder.append(token.display)
                 val end = builder.length
@@ -538,11 +609,7 @@ class OverlaySubtitleController(
                     selected.end == end &&
                     selected.lookupKey == token.lookupKey
 
-                val fgColor = when {
-                    isSelected -> Color.parseColor("#FFE066")
-                    isTail -> Color.parseColor("#9EC5FE")
-                    else -> Color.WHITE
-                }
+                val fgColor = if (isSelected) Color.parseColor("#FFE066") else defaultColor
                 builder.setSpan(
                     ForegroundColorSpan(fgColor),
                     start,
@@ -562,14 +629,34 @@ class OverlaySubtitleController(
                         start = start,
                         end = end,
                         display = token.display,
-                        lookupKey = token.lookupKey
+                        lookupKey = token.lookupKey,
+                        isFromPreviousLine = fromPreviousLine
                     )
                 )
             }
         }
 
-        appendTokens(stableTokens, isTail = false)
-        appendTokens(tailTokens, isTail = true)
+        if (prevTokens.isNotEmpty()) {
+            appendTokens(
+                tokens = prevTokens,
+                defaultColor = Color.parseColor("#A7B4C8"),
+                fromPreviousLine = true
+            )
+            if (stableTokens.isNotEmpty() || tailTokens.isNotEmpty()) {
+                builder.append('\n')
+            }
+        }
+
+        appendTokens(
+            tokens = stableTokens,
+            defaultColor = Color.WHITE,
+            fromPreviousLine = false
+        )
+        appendTokens(
+            tokens = tailTokens,
+            defaultColor = Color.parseColor("#9EC5FE"),
+            fromPreviousLine = false
+        )
 
         wordSpans = spans
         englishTextView.text = builder
@@ -620,26 +707,42 @@ class OverlaySubtitleController(
 
         val dictEntry: WordEntry? = SharedWordDictionary.lookupWord(range.lookupKey)
         val seq = ++activeLookupSeq
-        wordTitleView.text = dictEntry?.word ?: range.lookupKey
+        currentPopupWord = dictEntry?.word ?: range.lookupKey
+        currentPopupIpa = dictEntry?.ipa.orEmpty()
+        currentPopupPos = dictEntry?.partOfSpeech.orEmpty()
+        currentPopupExample = if (range.isFromPreviousLine) {
+            renderedPrevEnglish
+        } else {
+            listOf(renderedStable, renderedTail).filter { it.isNotBlank() }.joinToString(" ")
+        }
+        wordTitleView.text = currentPopupWord
 
         if (dictEntry != null) {
+            currentPopupMeaning = dictEntry.meaning
             wordSourceView.visibility = View.VISIBLE
             wordSourceView.text = "Từ điển có sẵn"
             wordMetaView.visibility = View.VISIBLE
             wordMetaView.text = "${dictEntry.ipa}  •  ${dictEntry.partOfSpeech}"
             wordMeaningView.text = dictEntry.meaning
+            updateSaveButtonVisual(isSaved = isWordSaved(range.lookupKey), canSave = true)
         } else {
+            currentPopupMeaning = ""
             wordSourceView.visibility = View.VISIBLE
             wordSourceView.text = "Dịch offline (ML Kit)"
             wordMetaView.visibility = View.GONE
             wordMeaningView.text = "Đang dịch từ này..."
+            updateSaveButtonVisual(isSaved = isWordSaved(range.lookupKey), canSave = false)
             onTranslateWord(range.lookupKey) { result ->
                 runOnMain {
                     if (activeLookupSeq != seq || selectedToken == null) return@runOnMain
-                    wordMeaningView.text = if (!result.isNullOrBlank()) {
-                        result
+                    if (!result.isNullOrBlank()) {
+                        currentPopupMeaning = result
+                        wordMeaningView.text = result
+                        updateSaveButtonVisual(isSaved = isWordSaved(range.lookupKey), canSave = true)
                     } else {
-                        "Chưa có bản dịch (kiểm tra gói dịch Anh–Việt trong app SubTap)."
+                        wordMeaningView.text =
+                            "Chưa có bản dịch (kiểm tra gói dịch Anh–Việt trong app SubTap)."
+                        updateSaveButtonVisual(isSaved = false, canSave = false)
                     }
                     rootContainer.post { clampOverlayY() }
                 }
@@ -822,7 +925,8 @@ class OverlaySubtitleController(
         val right = layout.getLineRight(line)
         if (x < left - dpF(6f) || x > right + dpF(6f)) return null
         val offset = layout.getOffsetForHorizontal(line, x.coerceIn(left, right))
-        return wordSpans.firstOrNull { offset in it.start..it.end }
+        return wordSpans.firstOrNull { offset in it.start until it.end }
+            ?: wordSpans.firstOrNull { offset == it.end }
     }
 
     private fun clampOverlayY() {
