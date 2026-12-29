@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -71,6 +72,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -96,6 +98,7 @@ import com.yourname.subtap.engine.LiveSubtitleController
 import com.yourname.subtap.engine.ModelStatus
 import com.yourname.subtap.engine.OfflineEnViTranslator
 import com.yourname.subtap.engine.TranscriptHistoryItem
+import com.yourname.subtap.engine.TranslationConfigHub
 import com.yourname.subtap.engine.VoskModelManager
 import com.yourname.subtap.engine.VoskModelState
 import com.yourname.subtap.flashcard.FlashcardService
@@ -159,6 +162,10 @@ fun TapSubtitleDemoScreen() {
     val flashcardInterval by VocabRepository.intervalMinutes.collectAsState()
     val isFlashcardRunning by VocabRepository.isFlashcardRunning.collectAsState()
     val currentFlashcard by VocabRepository.currentFlashcard.collectAsState()
+
+    val useAiSmooth by TranslationConfigHub.useAiSmooth.collectAsState()
+    val savedApiKey by TranslationConfigHub.apiKey.collectAsState()
+    val lastAiError by TranslationConfigHub.lastAiError.collectAsState()
 
     val simController = remember(scope, translator) {
         LiveSubtitleController(
@@ -247,9 +254,17 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
+    // Luôn yêu cầu chế độ Toàn màn hình trên Android 14+ để chuyển đổi tự do giữa mọi ứng dụng
     val startProjectionPrompt: () -> Unit = {
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mpm.createScreenCaptureIntent(
+                MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        projectionLauncher.launch(intent)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -297,7 +312,7 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    val onStartZaloTranslateClick: () -> Unit = {
+    val onStartScreenTranslateClick: () -> Unit = {
         if (!Settings.canDrawOverlays(context)) {
             openOverlaySettings()
         } else {
@@ -347,6 +362,7 @@ fun TapSubtitleDemoScreen() {
 
     LaunchedEffect(context) {
         VocabRepository.init(context)
+        TranslationConfigHub.init(context)
         VoskModelManager.refreshStatus(context)
     }
 
@@ -413,7 +429,7 @@ fun TapSubtitleDemoScreen() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.8",
+                text = "SubTap v0.9",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -428,20 +444,32 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Thẻ 1: Dịch tin nhắn Zalo song ngữ tự động (không cần Trợ năng)
-            ZaloBilingualCard(
+            // Thẻ 1: Dịch Màn Hình Song Ngữ 2 Chiều (chuyển tự do giữa mọi app) + Dịch mượt AI
+            ScreenBilingualCard(
                 hasOverlayPermission = hasOverlayPermission,
-                isZaloRunning = captureState.isCapturing && captureState.activeMode == CaptureMode.ZALO_SCREEN,
+                isRunning = captureState.isCapturing && captureState.activeMode == CaptureMode.ZALO_SCREEN,
                 isOverlayVisible = captureState.isOverlayVisible,
                 statusText = if (captureState.activeMode == CaptureMode.ZALO_SCREEN) {
                     captureState.statusMessage
                 } else {
-                    "Tự động quét tin nhắn tiếng Việt trên Zalo và hiện cả Tiếng Việt gốc + Tiếng Anh vừa dịch."
+                    "Chạy xuyên suốt mọi app (Zalo, Facebook, TikTok...): tự lọc giờ/nút bấm, gộp đủ câu và dịch 2 chiều Việt ⇄ Anh."
                 },
-                onStartZalo = onStartZaloTranslateClick,
-                onStopZalo = { AudioCaptureService.stop(context) },
+                useAiSmooth = useAiSmooth,
+                savedApiKey = savedApiKey,
+                lastAiError = lastAiError,
+                onStart = onStartScreenTranslateClick,
+                onStop = { AudioCaptureService.stop(context) },
                 onToggleOverlay = { AudioCaptureService.toggleOverlay(context) },
-                onGrantOverlay = openOverlaySettings
+                onGrantOverlay = openOverlaySettings,
+                onToggleAiSmooth = { enabled ->
+                    TranslationConfigHub.setUseAiSmooth(context, enabled)
+                },
+                onSaveApiKey = { key ->
+                    TranslationConfigHub.setApiKey(context, key)
+                    if (key.isNotBlank()) {
+                        TranslationConfigHub.setUseAiSmooth(context, true)
+                    }
+                }
             )
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -740,16 +768,24 @@ fun TapSubtitleDemoScreen() {
 }
 
 @Composable
-private fun ZaloBilingualCard(
+private fun ScreenBilingualCard(
     hasOverlayPermission: Boolean,
-    isZaloRunning: Boolean,
+    isRunning: Boolean,
     isOverlayVisible: Boolean,
     statusText: String,
-    onStartZalo: () -> Unit,
-    onStopZalo: () -> Unit,
+    useAiSmooth: Boolean,
+    savedApiKey: String,
+    lastAiError: String?,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
     onToggleOverlay: () -> Unit,
-    onGrantOverlay: () -> Unit
+    onGrantOverlay: () -> Unit,
+    onToggleAiSmooth: (Boolean) -> Unit,
+    onSaveApiKey: (String) -> Unit
 ) {
+    var showAiSettings by remember { mutableStateOf(false) }
+    var keyDraft by remember(savedApiKey) { mutableStateOf(savedApiKey) }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
@@ -763,14 +799,14 @@ private fun ZaloBilingualCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Dịch Zalo Song Ngữ Tự Động",
+                    text = "Dịch Màn Hình 2 Chiều (Mọi App)",
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = if (isZaloRunning) "● Đang chạy" else "Không cần Trợ năng",
-                    color = if (isZaloRunning) Color(0xFF7BE0A8) else Color(0xFF9EC5FE),
+                    text = if (isRunning) "● Đang chạy" else "Toàn màn hình",
+                    color = if (isRunning) Color(0xFF7BE0A8) else Color(0xFF9EC5FE),
                     fontSize = 11.5.sp
                 )
             }
@@ -779,7 +815,7 @@ private fun ZaloBilingualCard(
 
             Text(
                 text = statusText,
-                color = if (isZaloRunning) Color(0xFF7BE0A8) else Color(0xFFAAB4C4),
+                color = if (isRunning) Color(0xFF7BE0A8) else Color(0xFFAAB4C4),
                 fontSize = 12.sp
             )
 
@@ -795,15 +831,15 @@ private fun ZaloBilingualCard(
                 ) {
                     Text("Cấp quyền Overlay trước", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 }
-            } else if (!isZaloRunning) {
+            } else if (!isRunning) {
                 Button(
-                    onClick = onStartZalo,
+                    onClick = onStart,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFFFFE066),
                         contentColor = Color(0xFF10131A)
                     )
                 ) {
-                    Text("Bắt đầu dịch Zalo (Việt ⇄ Anh)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text("Bắt đầu dịch toàn màn hình (Việt ⇄ Anh)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -815,17 +851,129 @@ private fun ZaloBilingualCard(
                         )
                     }
                     OutlinedButton(
-                        onClick = onStopZalo,
+                        onClick = onStop,
                         border = BorderStroke(1.dp, Color(0xFFFF9B9B))
                     ) {
-                        Text("⏹ Dừng dịch Zalo", color = Color(0xFFFF9B9B), fontSize = 12.sp)
+                        Text("⏹ Dừng dịch", color = Color(0xFFFF9B9B), fontSize = 12.sp)
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color(0xFF283246))
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Tùy chọn Dịch mượt bằng AI (Gemini API miễn phí)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "✨ Dịch mượt tự nhiên bằng AI",
+                        color = Color(0xFFE4E9F2),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = when {
+                            useAiSmooth && savedApiKey.isNotBlank() ->
+                                lastAiError ?: "Đang bật • dịch khẩu ngữ Zalo/Facebook tự nhiên"
+                            savedApiKey.isBlank() ->
+                                "Tùy chọn: dán Gemini API Key miễn phí để dịch mềm mại hơn"
+                            else -> "Đang dùng dịch Offline (ML Kit + lọc khẩu ngữ)"
+                        },
+                        color = when {
+                            lastAiError != null -> Color(0xFFFFB499)
+                            useAiSmooth && savedApiKey.isNotBlank() -> Color(0xFF7BE0A8)
+                            else -> Color(0xFF8C97AA)
+                        },
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = useAiSmooth && savedApiKey.isNotBlank(),
+                    onCheckedChange = { wantEnable ->
+                        if (wantEnable && savedApiKey.isBlank()) {
+                            showAiSettings = true
+                        } else {
+                            onToggleAiSmooth(wantEnable)
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF10131A),
+                        checkedTrackColor = Color(0xFF9EC5FE)
+                    )
+                )
+            }
+
+            TextButton(
+                onClick = { showAiSettings = !showAiSettings },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (showAiSettings) "Ẩn cài đặt API Key" else if (savedApiKey.isBlank()) "Nhập Gemini API Key (miễn phí)" else "Đổi / xóa API Key",
+                    color = Color(0xFF9EC5FE),
+                    fontSize = 12.sp
+                )
+            }
+
+            if (showAiSettings) {
+                OutlinedTextField(
+                    value = keyDraft,
+                    onValueChange = { keyDraft = it },
+                    label = { Text("Gemini API Key (aistudio.google.com/apikey)", fontSize = 11.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFF9EC5FE),
+                        unfocusedBorderColor = Color(0xFF394154),
+                        focusedLabelColor = Color(0xFF9EC5FE),
+                        unfocusedLabelColor = Color(0xFF8C97AA),
+                        cursorColor = Color(0xFF9EC5FE)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onSaveApiKey(keyDraft)
+                            showAiSettings = false
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF9EC5FE),
+                            contentColor = Color(0xFF10131A)
+                        )
+                    ) {
+                        Text("Lưu & bật AI", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                    if (savedApiKey.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                keyDraft = ""
+                                onSaveApiKey("")
+                                onToggleAiSmooth(false)
+                                showAiSettings = false
+                            }
+                        ) {
+                            Text("Xóa Key", color = Color(0xFFFF9B9B), fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Cách dùng: Bấm Bắt đầu → chọn \"Toàn màn hình\" → mở Zalo. Ngoài ra có thể bôi đen bất kỳ câu tiếng Việt hoặc từ tiếng Anh nào → chọn \"Dịch SubTap\" để dịch chuẩn 100% dấu.",
+                text = "Mẹo: chuyển qua bất kỳ app nào (Zalo, Facebook, TikTok, Chrome) đều tự dịch mà không phải quay lại SubTap. Bôi đen chữ → \"Dịch SubTap\" để dịch chuẩn 100% dấu.",
                 color = Color(0xFF7D8798),
                 fontSize = 11.sp
             )
@@ -1239,7 +1387,7 @@ private fun OverlayPermissionCard(
 
             if (!hasPermission) {
                 Text(
-                    text = "Cần bật quyền \"Hiển thị trên ứng dụng khác\" để hiện phụ đề Live trên video và bảng dịch song ngữ trên Zalo.",
+                    text = "Cần bật quyền \"Hiển thị trên ứng dụng khác\" để hiện phụ đề Live và bảng dịch song ngữ.",
                     color = Color(0xFFAAB4C4),
                     fontSize = 12.sp
                 )
@@ -1497,7 +1645,7 @@ private fun AudioCaptureTestCard(
                 text = if (state.activeMode == CaptureMode.LIVE_SUB || !state.isCapturing) {
                     state.statusMessage
                 } else {
-                    "Đang chạy chế độ Dịch Zalo ở trên"
+                    "Đang chạy chế độ Dịch Màn Hình ở trên"
                 },
                 color = accentColor,
                 fontSize = 12.sp,
@@ -1598,7 +1746,7 @@ private fun AudioCaptureTestCard(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Bấm bắt đầu → chọn \"Toàn màn hình\" → mở thẳng YouTube / TikTok Live và chạm từ ngay trên khung nổi.",
+                    text = "Tự động mở ở chế độ Toàn màn hình → chuyển qua YouTube / TikTok Live bất kỳ lúc nào.",
                     color = Color(0xFF7D8798),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center
