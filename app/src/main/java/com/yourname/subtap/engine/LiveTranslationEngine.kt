@@ -38,14 +38,25 @@ private suspend fun Task<String>.awaitString(): String = suspendCancellableCorou
     addOnCanceledListener { if (cont.isActive) cont.cancel() }
 }
 
-/** Bộ dịch Anh -> Việt chạy trên thiết bị bằng Google ML Kit. */
+/**
+ * Bộ dịch 2 chiều Anh <-> Việt chạy hoàn toàn trên thiết bị bằng Google ML Kit.
+ * (ML Kit dùng chung 2 gói ngôn ngữ EN và VI cho cả 2 chiều nên không tốn thêm dung lượng.)
+ */
 class OfflineEnViTranslator {
-    private val options = TranslatorOptions.Builder()
-        .setSourceLanguage(TranslateLanguage.ENGLISH)
-        .setTargetLanguage(TranslateLanguage.VIETNAMESE)
-        .build()
+    private val enToViTranslator = Translation.getClient(
+        TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.VIETNAMESE)
+            .build()
+    )
 
-    private val translator = Translation.getClient(options)
+    private val viToEnTranslator = Translation.getClient(
+        TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.VIETNAMESE)
+            .setTargetLanguage(TranslateLanguage.ENGLISH)
+            .build()
+    )
+
     private var isClosed = false
 
     private val _modelStatus = MutableStateFlow<ModelStatus>(ModelStatus.Idle)
@@ -57,7 +68,8 @@ class OfflineEnViTranslator {
         _modelStatus.value = ModelStatus.Downloading
         try {
             val conditions = DownloadConditions.Builder().build()
-            translator.downloadModelIfNeeded(conditions).awaitVoid()
+            enToViTranslator.downloadModelIfNeeded(conditions).awaitVoid()
+            viToEnTranslator.downloadModelIfNeeded(conditions).awaitVoid()
             if (!isClosed) {
                 _modelStatus.value = ModelStatus.Ready
             }
@@ -70,13 +82,73 @@ class OfflineEnViTranslator {
         }
     }
 
+    /** Dịch Anh -> Việt (có tự xử lý dự phòng khi từ lẻ bị sai chính tả nhẹ như accidently). */
     suspend fun translate(text: String): String {
         val cleaned = text.trim()
         if (isClosed || cleaned.isEmpty() || _modelStatus.value !is ModelStatus.Ready) {
             return ""
         }
+        val direct = try {
+            enToViTranslator.translate(cleaned).awaitString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (direct.isNotEmpty() && !direct.equals(cleaned, ignoreCase = true)) {
+            return direct
+        }
+
+        // Nếu chỉ là 1 từ lẻ mà ML Kit trả lại y hệt chữ gốc, thử vài biến thể chính tả/từ gốc
+        if (!cleaned.contains(' ')) {
+            val lower = cleaned.lowercase()
+            val candidates = buildList {
+                if (lower.endsWith("tly") && lower.length > 5) {
+                    add(lower.dropLast(2) + "ally")
+                }
+                if (lower.endsWith("icly") && lower.length > 5) {
+                    add(lower.dropLast(2) + "ally")
+                }
+                if (lower.endsWith("ly") && lower.length > 5 && !lower.endsWith("ally")) {
+                    add(lower.dropLast(2) + "ally")
+                }
+                if (lower.endsWith("ing") && lower.length > 4) {
+                    add(lower.removeSuffix("ing"))
+                    add(lower.removeSuffix("ing") + "e")
+                }
+                if (lower.endsWith("ed") && lower.length > 3) {
+                    add(lower.removeSuffix("ed"))
+                    add(lower.removeSuffix("ed") + "e")
+                }
+                if (lower.endsWith("s") && lower.length > 3) {
+                    add(lower.removeSuffix("s"))
+                }
+            }.distinct()
+
+            for (cand in candidates) {
+                val alt = try {
+                    enToViTranslator.translate(cand).awaitString().trim()
+                } catch (_: Exception) {
+                    ""
+                }
+                if (alt.isNotEmpty() &&
+                    !alt.equals(cand, ignoreCase = true) &&
+                    !alt.equals(cleaned, ignoreCase = true)
+                ) {
+                    return alt
+                }
+            }
+        }
+
+        return direct
+    }
+
+    /** Dịch Việt -> Anh (dùng cho cả câu tiếng Việt trên Zalo, Facebook...). */
+    suspend fun translateViToEn(text: String): String {
+        val cleaned = text.trim()
+        if (isClosed || cleaned.isEmpty() || _modelStatus.value !is ModelStatus.Ready) {
+            return ""
+        }
         return try {
-            translator.translate(cleaned).awaitString()
+            viToEnTranslator.translate(cleaned).awaitString().trim()
         } catch (_: Exception) {
             ""
         }
@@ -85,7 +157,8 @@ class OfflineEnViTranslator {
     fun close() {
         if (isClosed) return
         isClosed = true
-        translator.close()
+        runCatching { enToViTranslator.close() }
+        runCatching { viToEnTranslator.close() }
     }
 }
 
@@ -114,10 +187,6 @@ data class LiveSubtitleState(
         get() = isFrozenForLookup || isManuallyPaused
 }
 
-/**
- * Điều phối chữ chạy từng từ (streaming) + dịch cuốn chiếu:
- * - Tách riêng isFrozenForLookup (tự động khi chạm từ) và isManuallyPaused (người dùng bấm tạm dừng).
- */
 class LiveSubtitleController(
     private val scope: CoroutineScope,
     private val translateEnToVi: suspend (String) -> String,
