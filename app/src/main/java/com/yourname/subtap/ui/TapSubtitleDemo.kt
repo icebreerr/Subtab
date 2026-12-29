@@ -91,6 +91,7 @@ import com.yourname.subtap.data.WordEntry
 import com.yourname.subtap.engine.AudioCaptureHub
 import com.yourname.subtap.engine.AudioCaptureService
 import com.yourname.subtap.engine.AudioCaptureState
+import com.yourname.subtap.engine.CaptureMode
 import com.yourname.subtap.engine.LiveSubtitleController
 import com.yourname.subtap.engine.ModelStatus
 import com.yourname.subtap.engine.OfflineEnViTranslator
@@ -98,7 +99,6 @@ import com.yourname.subtap.engine.TranscriptHistoryItem
 import com.yourname.subtap.engine.VoskModelManager
 import com.yourname.subtap.engine.VoskModelState
 import com.yourname.subtap.flashcard.FlashcardService
-import com.yourname.subtap.overlay.ScreenTapTranslateHub
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -160,9 +160,6 @@ fun TapSubtitleDemoScreen() {
     val isFlashcardRunning by VocabRepository.isFlashcardRunning.collectAsState()
     val currentFlashcard by VocabRepository.currentFlashcard.collectAsState()
 
-    val isScreenTapConnected by ScreenTapTranslateHub.isServiceConnected.collectAsState()
-    val isScreenTapBubbleEnabled by ScreenTapTranslateHub.isBubbleEnabled.collectAsState()
-
     val simController = remember(scope, translator) {
         LiveSubtitleController(
             scope = scope,
@@ -174,16 +171,13 @@ fun TapSubtitleDemoScreen() {
     val wordTranslationCache = remember { mutableStateMapOf<String, String>() }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var hasAccessibilityPermission by remember {
-        mutableStateOf(ScreenTapTranslateHub.isAccessibilityEnabled(context))
-    }
     var autoOpenOverlay by remember { mutableStateOf(true) }
+    var pendingCaptureMode by remember { mutableStateOf(CaptureMode.LIVE_SUB) }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
-                hasAccessibilityPermission = ScreenTapTranslateHub.isAccessibilityEnabled(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -199,18 +193,6 @@ fun TapSubtitleDemoScreen() {
     val openOverlaySettings: () -> Unit = {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${context.packageName}")
-        )
-        runCatching { context.startActivity(intent) }
-    }
-
-    val openAccessibilitySettings: () -> Unit = {
-        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-    }
-
-    val openAppDetailsSettings: () -> Unit = {
-        val intent = Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:${context.packageName}")
         )
         runCatching { context.startActivity(intent) }
@@ -254,10 +236,14 @@ fun TapSubtitleDemoScreen() {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            val shouldShowOverlay = autoOpenOverlay && Settings.canDrawOverlays(context)
-            AudioCaptureService.start(context, result.resultCode, data, shouldShowOverlay)
+            if (pendingCaptureMode == CaptureMode.ZALO_SCREEN) {
+                AudioCaptureService.startZaloScreen(context, result.resultCode, data)
+            } else {
+                val shouldShowOverlay = autoOpenOverlay && Settings.canDrawOverlays(context)
+                AudioCaptureService.startLiveSub(context, result.resultCode, data, shouldShowOverlay)
+            }
         } else {
-            AudioCaptureHub.setMessage("Bạn đã hủy cấp quyền chia sẻ âm thanh.")
+            AudioCaptureHub.setMessage("Bạn đã hủy cấp quyền chia sẻ màn hình.")
         }
     }
 
@@ -269,19 +255,24 @@ fun TapSubtitleDemoScreen() {
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-        if (audioGranted) {
+        if (pendingCaptureMode == CaptureMode.ZALO_SCREEN) {
             startProjectionPrompt()
         } else {
-            AudioCaptureHub.setError("Cần quyền Ghi âm (micro) để Android cho phép thu âm nội bộ.")
+            val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+            if (audioGranted) {
+                startProjectionPrompt()
+            } else {
+                AudioCaptureHub.setError("Cần quyền Ghi âm (micro) để Android cho phép thu âm nội bộ.")
+            }
         }
     }
 
-    val onStartCaptureClick: () -> Unit = {
+    val onStartLiveSubClick: () -> Unit = {
+        pendingCaptureMode = CaptureMode.LIVE_SUB
         val neededPermissions = buildList {
             if (ContextCompat.checkSelfPermission(
                     context,
@@ -303,6 +294,29 @@ fun TapSubtitleDemoScreen() {
             startProjectionPrompt()
         } else {
             permissionLauncher.launch(neededPermissions.toTypedArray())
+        }
+    }
+
+    val onStartZaloTranslateClick: () -> Unit = {
+        if (!Settings.canDrawOverlays(context)) {
+            openOverlaySettings()
+        } else {
+            pendingCaptureMode = CaptureMode.ZALO_SCREEN
+            val neededPermissions = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            if (neededPermissions.isEmpty()) {
+                startProjectionPrompt()
+            } else {
+                permissionLauncher.launch(neededPermissions.toTypedArray())
+            }
         }
     }
 
@@ -333,7 +347,6 @@ fun TapSubtitleDemoScreen() {
 
     LaunchedEffect(context) {
         VocabRepository.init(context)
-        ScreenTapTranslateHub.init(context)
         VoskModelManager.refreshStatus(context)
     }
 
@@ -341,8 +354,8 @@ fun TapSubtitleDemoScreen() {
         translator.ensureModelDownloaded()
     }
 
-    LaunchedEffect(captureState.isCapturing) {
-        if (captureState.isCapturing) {
+    LaunchedEffect(captureState.isCapturing, captureState.activeMode) {
+        if (captureState.isCapturing && captureState.activeMode == CaptureMode.LIVE_SUB) {
             isSimPlaying = false
             displayMode = DisplayMode.REAL_LIVE
         }
@@ -400,7 +413,7 @@ fun TapSubtitleDemoScreen() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.7",
+                text = "SubTap v0.8",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -415,7 +428,25 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Thẻ 1: Quản lý mô hình nhận diện giọng nói Vosk EN
+            // Thẻ 1: Dịch tin nhắn Zalo song ngữ tự động (không cần Trợ năng)
+            ZaloBilingualCard(
+                hasOverlayPermission = hasOverlayPermission,
+                isZaloRunning = captureState.isCapturing && captureState.activeMode == CaptureMode.ZALO_SCREEN,
+                isOverlayVisible = captureState.isOverlayVisible,
+                statusText = if (captureState.activeMode == CaptureMode.ZALO_SCREEN) {
+                    captureState.statusMessage
+                } else {
+                    "Tự động quét tin nhắn tiếng Việt trên Zalo và hiện cả Tiếng Việt gốc + Tiếng Anh vừa dịch."
+                },
+                onStartZalo = onStartZaloTranslateClick,
+                onStopZalo = { AudioCaptureService.stop(context) },
+                onToggleOverlay = { AudioCaptureService.toggleOverlay(context) },
+                onGrantOverlay = openOverlaySettings
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Thẻ 2: Quản lý mô hình nhận diện giọng nói Vosk EN
             VoskModelCard(
                 state = voskState,
                 onDownload = { scope.launch { VoskModelManager.downloadAndInstall(context) } },
@@ -434,11 +465,11 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Thẻ 2: Quyền cửa sổ phụ đề nổi (Overlay)
+            // Thẻ 3: Quyền cửa sổ phụ đề nổi (Overlay)
             OverlayPermissionCard(
                 hasPermission = hasOverlayPermission,
                 autoOpenOverlay = autoOpenOverlay,
-                isCapturing = captureState.isCapturing,
+                isCapturing = captureState.isCapturing && captureState.activeMode == CaptureMode.LIVE_SUB,
                 isOverlayVisible = captureState.isOverlayVisible,
                 onAutoOpenChanged = { autoOpenOverlay = it },
                 onGrantClick = openOverlaySettings,
@@ -447,25 +478,12 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Thẻ 3 (Mới ở v0.7): Kính lúp chạm dịch màn hình 2 chiều (TikTok, Facebook, Zalo...)
-            ScreenTapTranslateCard(
-                isEnabled = isScreenTapConnected || hasAccessibilityPermission,
-                isBubbleOn = isScreenTapBubbleEnabled,
-                onToggleBubble = { enabled ->
-                    ScreenTapTranslateHub.setBubbleEnabled(context, enabled)
-                },
-                onOpenAccessibility = openAccessibilitySettings,
-                onOpenAppDetails = openAppDetailsSettings
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Thẻ 4: Thu âm nội bộ + điều khiển phiên Live
+            // Thẻ 4: Thu âm nội bộ + điều khiển phiên Live Sub
             AudioCaptureTestCard(
                 state = captureState,
                 isVoskReady = voskState is VoskModelState.Ready,
                 willShowOverlay = autoOpenOverlay && hasOverlayPermission,
-                onStart = onStartCaptureClick,
+                onStart = onStartLiveSubClick,
                 onStop = { AudioCaptureService.stop(context) }
             )
 
@@ -722,18 +740,21 @@ fun TapSubtitleDemoScreen() {
 }
 
 @Composable
-private fun ScreenTapTranslateCard(
-    isEnabled: Boolean,
-    isBubbleOn: Boolean,
-    onToggleBubble: (Boolean) -> Unit,
-    onOpenAccessibility: () -> Unit,
-    onOpenAppDetails: () -> Unit
+private fun ZaloBilingualCard(
+    hasOverlayPermission: Boolean,
+    isZaloRunning: Boolean,
+    isOverlayVisible: Boolean,
+    statusText: String,
+    onStartZalo: () -> Unit,
+    onStopZalo: () -> Unit,
+    onToggleOverlay: () -> Unit,
+    onGrantOverlay: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
-        border = BorderStroke(1.dp, Color(0xFF2D3548))
+        border = BorderStroke(1.dp, Color(0xFF33496B))
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -742,77 +763,72 @@ private fun ScreenTapTranslateCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Chạm dịch màn hình 2 chiều (🔍)",
+                    text = "Dịch Zalo Song Ngữ Tự Động",
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = if (isEnabled) "● Đã bật" else "Chưa bật",
-                    color = if (isEnabled) Color(0xFF7BE0A8) else Color(0xFFFFE066),
-                    fontSize = 12.sp
+                    text = if (isZaloRunning) "● Đang chạy" else "Không cần Trợ năng",
+                    color = if (isZaloRunning) Color(0xFF7BE0A8) else Color(0xFF9EC5FE),
+                    fontSize = 11.5.sp
                 )
             }
 
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = "Dùng trên bình luận TikTok, Facebook, Zalo: chạm từ tiếng Anh dịch sang Việt; chạm câu tiếng Việt dịch cả câu sang Anh.",
-                color = Color(0xFFAAB4C4),
+                text = statusText,
+                color = if (isZaloRunning) Color(0xFF7BE0A8) else Color(0xFFAAB4C4),
                 fontSize = 12.sp
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            if (!isEnabled) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onOpenAccessibility,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFFFE066),
-                            contentColor = Color(0xFF10131A)
-                        )
-                    ) {
-                        Text("Bật trong Trợ năng", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-                    OutlinedButton(onClick = onOpenAppDetails) {
-                        Text("Mở thông tin app", color = Color.White, fontSize = 12.sp)
-                    }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Mẹo Redmi/Android 13+: nếu máy báo \"Cài đặt bị hạn chế\" khi bật Trợ năng, bấm \"Mở thông tin app\" → dấu 3 chấm (⋮) góc trên phải → Cho phép cài đặt bị hạn chế, rồi quay lại bật SubTap trong Ứng dụng đã tải xuống.",
-                    color = Color(0xFF7D8798),
-                    fontSize = 11.sp
-                )
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            if (!hasOverlayPermission) {
+                Button(
+                    onClick = onGrantOverlay,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFFE066),
+                        contentColor = Color(0xFF10131A)
+                    )
                 ) {
-                    Text(
-                        text = "Hiện nút kính lúp nổi (🔍) trên màn hình",
-                        color = Color(0xFFD5DCE6),
-                        fontSize = 13.sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Switch(
-                        checked = isBubbleOn,
-                        onCheckedChange = onToggleBubble,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF10131A),
-                            checkedTrackColor = Color(0xFF7BE0A8)
-                        )
-                    )
+                    Text("Cấp quyền Overlay trước", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Cách dùng: chạm 🔍 rồi chạm thẳng vào chữ — hoặc kéo thả 🔍 đặt lên từ/câu cần dịch.",
-                    color = Color(0xFF7D8798),
-                    fontSize = 11.sp
-                )
+            } else if (!isZaloRunning) {
+                Button(
+                    onClick = onStartZalo,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFFE066),
+                        contentColor = Color(0xFF10131A)
+                    )
+                ) {
+                    Text("Bắt đầu dịch Zalo (Việt ⇄ Anh)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onToggleOverlay) {
+                        Text(
+                            text = if (isOverlayVisible) "Ẩn bảng" else "Hiện bảng",
+                            color = Color.White,
+                            fontSize = 12.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onStopZalo,
+                        border = BorderStroke(1.dp, Color(0xFFFF9B9B))
+                    ) {
+                        Text("⏹ Dừng dịch Zalo", color = Color(0xFFFF9B9B), fontSize = 12.sp)
+                    }
+                }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Cách dùng: Bấm Bắt đầu → chọn \"Toàn màn hình\" → mở Zalo. Ngoài ra có thể bôi đen bất kỳ câu tiếng Việt hoặc từ tiếng Anh nào → chọn \"Dịch SubTap\" để dịch chuẩn 100% dấu.",
+                color = Color(0xFF7D8798),
+                fontSize = 11.sp
+            )
         }
     }
 }
@@ -1106,7 +1122,7 @@ private fun VocabAndFlashcardCard(
                 Spacer(modifier = Modifier.height(10.dp))
                 if (savedVocab.isEmpty()) {
                     Text(
-                        text = "Chưa có từ nào. Khi xem live hoặc chạm dịch từ tiếng Anh, bấm \"⭐ Lưu vào sổ\" hoặc bấm \"Nạp 6 từ mẫu\" để thử ngay.",
+                        text = "Chưa có từ nào. Khi xem live hoặc bôi đen từ chọn \"Dịch SubTap\", bấm \"⭐ Lưu sổ từ\" để thêm.",
                         color = Color(0xFF8C97AA),
                         fontSize = 12.sp
                     )
@@ -1207,7 +1223,7 @@ private fun OverlayPermissionCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Phụ đề nổi trên video (Overlay)",
+                    text = "Quyền cửa sổ nổi (Overlay)",
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
@@ -1223,7 +1239,7 @@ private fun OverlayPermissionCard(
 
             if (!hasPermission) {
                 Text(
-                    text = "Cần bật quyền \"Hiển thị trên ứng dụng khác\" để phụ đề hiện thẳng lên YouTube / TikTok Live và chạm dịch từ ngay trên video.",
+                    text = "Cần bật quyền \"Hiển thị trên ứng dụng khác\" để hiện phụ đề Live trên video và bảng dịch song ngữ trên Zalo.",
                     color = Color(0xFFAAB4C4),
                     fontSize = 12.sp
                 )
@@ -1244,7 +1260,7 @@ private fun OverlayPermissionCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Tự mở phụ đề nổi khi bấm bắt đầu",
+                        text = "Tự mở phụ đề nổi khi nghe Live",
                         color = Color(0xFFD5DCE6),
                         fontSize = 13.sp,
                         modifier = Modifier.weight(1f)
@@ -1272,7 +1288,7 @@ private fun OverlayPermissionCard(
 
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Mẹo Xiaomi/Redmi: nếu phụ đề tự tắt sau vài phút, vào Cài đặt → Ứng dụng → SubTap → Tiết kiệm pin → Không hạn chế.",
+                    text = "Mẹo Xiaomi/Redmi: vào Cài đặt → Ứng dụng → SubTap → Tiết kiệm pin → Không hạn chế để không bị tắt ngang.",
                     color = Color(0xFF7D8798),
                     fontSize = 11.sp
                 )
@@ -1439,10 +1455,11 @@ private fun AudioCaptureTestCard(
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
+    val isLiveSubActive = state.isCapturing && state.activeMode == CaptureMode.LIVE_SUB
     val accentColor = when {
         state.errorMessage != null -> Color(0xFFFF9B9B)
-        state.hasDetectedAudio -> Color(0xFF7BE0A8)
-        state.isCapturing -> Color(0xFF9EC5FE)
+        isLiveSubActive && state.hasDetectedAudio -> Color(0xFF7BE0A8)
+        isLiveSubActive -> Color(0xFF9EC5FE)
         else -> Color(0xFFAAB4C4)
     }
 
@@ -1462,13 +1479,13 @@ private fun AudioCaptureTestCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Thu âm thanh nội bộ",
+                    text = "Nghe & dịch Live (TikTok / YouTube)",
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = if (state.isCapturing) "Đang chạy • ${state.elapsedSeconds}s" else "Đang tắt",
+                    text = if (isLiveSubActive) "Đang chạy • ${state.elapsedSeconds}s" else "Đang tắt",
                     color = accentColor,
                     fontSize = 12.sp
                 )
@@ -1477,7 +1494,11 @@ private fun AudioCaptureTestCard(
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = state.statusMessage,
+                text = if (state.activeMode == CaptureMode.LIVE_SUB || !state.isCapturing) {
+                    state.statusMessage
+                } else {
+                    "Đang chạy chế độ Dịch Zalo ở trên"
+                },
                 color = accentColor,
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center,
@@ -1503,7 +1524,7 @@ private fun AudioCaptureTestCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(state.normalizedLevel.coerceIn(0f, 1f))
+                        .fillMaxWidth(if (isLiveSubActive) state.normalizedLevel.coerceIn(0f, 1f) else 0f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (state.currentDb > -45f) Color(0xFF7BE0A8) else Color(0xFF60708D))
@@ -1558,7 +1579,7 @@ private fun AudioCaptureTestCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (!state.isCapturing) {
+            if (!isLiveSubActive) {
                 Button(
                     onClick = onStart,
                     colors = ButtonDefaults.buttonColors(
