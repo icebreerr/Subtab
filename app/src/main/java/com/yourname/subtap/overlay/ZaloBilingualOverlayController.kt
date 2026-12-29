@@ -30,13 +30,14 @@ data class BilingualChatItem(
     val id: String,
     val original: String,
     val translated: String,
-    val isViToEn: Boolean
+    val isViToEn: Boolean,
+    val isAiSmooth: Boolean = false
 )
 
 /**
- * Cửa sổ nổi song ngữ dành cho Zalo / ứng dụng nhắn tin (không cần quyền Trợ năng):
- * - Hiển thị từng tin nhắn với cả 2 dòng: Tiếng Việt gốc + bản dịch Tiếng Anh tương ứng.
- * - Có nút đọc loa (🔊), sao chép (📋), chỉnh cỡ chữ, tạm dừng, thu gọn và kéo đổi vị trí.
+ * Cửa sổ nổi song ngữ cho mọi ứng dụng (Zalo, Facebook, TikTok, Chrome...):
+ * - Tiếng Việt -> dịch cả câu sang Tiếng Anh (màu vàng).
+ * - Tiếng Anh -> tự động đảo chiều dịch cả câu sang Tiếng Việt (màu xanh ngọc sáng).
  */
 class ZaloBilingualOverlayController(
     context: Context,
@@ -136,7 +137,6 @@ class ZaloBilingualOverlayController(
         }
     }
 
-    /** Trả về tọa độ thực trên màn hình của cửa sổ nổi để bộ OCR bỏ qua, tránh tự đọc lại chữ của mình. */
     fun getOverlayBoundsOnScreen(): Rect? {
         if (!isShowing || rootContainer.visibility != View.VISIBLE) return null
         val w = rootContainer.width
@@ -154,14 +154,8 @@ class ZaloBilingualOverlayController(
             statusDotView.setTextColor(dotColor)
             pauseBtn.text = if (paused) "▶" else "⏸"
             pauseBtn.setTextColor(if (paused) Color.parseColor("#FFE066") else Color.WHITE)
-            miniPill.text = if (paused) "● Zalo ⇄ EN (giữ)" else "● Zalo ⇄ EN"
+            miniPill.text = if (paused) "● Song Ngữ (giữ)" else "● Song Ngữ"
             miniPill.setTextColor(dotColor)
-        }
-    }
-
-    fun setHint(text: String) {
-        runOnMain {
-            hintTextView.text = text
         }
     }
 
@@ -188,7 +182,7 @@ class ZaloBilingualOverlayController(
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(10), dp(7), dp(10), dp(7))
                 background = roundedBox(
-                    fillColor = Color.argb(215, 28, 35, 49),
+                    fillColor = Color.argb(218, 26, 33, 47),
                     radiusDp = 10f,
                     strokeColor = Color.parseColor("#384359")
                 )
@@ -200,7 +194,7 @@ class ZaloBilingualOverlayController(
                 }
             }
 
-            // Dòng 1: Văn bản gốc (Tiếng Việt)
+            // Dòng 1: Văn bản gốc
             val origView = TextView(appContext).apply {
                 text = if (item.isViToEn) "🇻🇳 ${item.original}" else "🇬🇧 ${item.original}"
                 setTextColor(Color.parseColor("#B8C4D8"))
@@ -208,10 +202,10 @@ class ZaloBilingualOverlayController(
                 setLineSpacing(dpF(1f), 1.05f)
             }
 
-            // Dòng 2: Bản dịch tương ứng (Tiếng Anh)
+            // Dòng 2: Bản dịch tương ứng (tự đảo chiều)
             val transView = TextView(appContext).apply {
                 text = if (item.isViToEn) "🇬🇧 ${item.translated}" else "🇻🇳 ${item.translated}"
-                setTextColor(if (item.isViToEn) Color.parseColor("#FFE066") else Color.WHITE)
+                setTextColor(if (item.isViToEn) Color.parseColor("#FFE066") else Color.parseColor("#8CF0BA"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
                 typeface = Typeface.DEFAULT_BOLD
                 setLineSpacing(dpF(1f), 1.05f)
@@ -220,11 +214,18 @@ class ZaloBilingualOverlayController(
 
             val actionRow = LinearLayout(appContext).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 )
+            }
+
+            val modeTag = TextView(appContext).apply {
+                text = if (item.isAiSmooth) "✨ AI mượt" else "Offline"
+                setTextColor(if (item.isAiSmooth) Color.parseColor("#9EC5FE") else Color.parseColor("#6E7B91"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
             val englishText = if (item.isViToEn) item.translated else item.original
@@ -262,6 +263,7 @@ class ZaloBilingualOverlayController(
                 }
             }
 
+            actionRow.addView(modeTag)
             actionRow.addView(speakChip)
             actionRow.addView(copyChip)
 
@@ -322,7 +324,7 @@ class ZaloBilingualOverlayController(
         }
 
         statusTitleView = TextView(appContext).apply {
-            text = " Zalo Song Ngữ (kéo)"
+            text = " Song Ngữ 2 Chiều (kéo)"
             setTextColor(Color.parseColor("#E3E9F4"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -365,7 +367,7 @@ class ZaloBilingualOverlayController(
         headerRow.addView(closeBtn)
 
         hintTextView = TextView(appContext).apply {
-            text = "Mở đoạn chat Zalo để tự động hiện tin nhắn tiếng Việt kèm bản dịch tiếng Anh..."
+            text = "Mở Zalo, Facebook, TikTok... hệ thống sẽ tự nhận diện câu đầy đủ và dịch 2 chiều Việt ⇄ Anh."
             setTextColor(Color.parseColor("#A7B4C8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.CENTER
@@ -394,7 +396,7 @@ class ZaloBilingualOverlayController(
         mainCard.addView(scrollView)
 
         miniPill = TextView(appContext).apply {
-            text = "● Zalo ⇄ EN"
+            text = "● Song Ngữ"
             setTextColor(Color.parseColor("#7BE0A8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
