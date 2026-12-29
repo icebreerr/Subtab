@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,6 +43,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -67,6 +70,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -80,7 +84,9 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.yourname.subtap.data.SavedVocabItem
 import com.yourname.subtap.data.SharedWordDictionary
+import com.yourname.subtap.data.VocabRepository
 import com.yourname.subtap.data.WordEntry
 import com.yourname.subtap.engine.AudioCaptureHub
 import com.yourname.subtap.engine.AudioCaptureService
@@ -91,6 +97,7 @@ import com.yourname.subtap.engine.OfflineEnViTranslator
 import com.yourname.subtap.engine.TranscriptHistoryItem
 import com.yourname.subtap.engine.VoskModelManager
 import com.yourname.subtap.engine.VoskModelState
+import com.yourname.subtap.flashcard.FlashcardService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -147,6 +154,11 @@ fun TapSubtitleDemoScreen() {
     val serviceLiveState by AudioCaptureHub.liveSubtitle.collectAsState()
     val historyItems by AudioCaptureHub.history.collectAsState()
 
+    val savedVocab by VocabRepository.items.collectAsState()
+    val flashcardInterval by VocabRepository.intervalMinutes.collectAsState()
+    val isFlashcardRunning by VocabRepository.isFlashcardRunning.collectAsState()
+    val currentFlashcard by VocabRepository.currentFlashcard.collectAsState()
+
     val simController = remember(scope, translator) {
         LiveSubtitleController(
             scope = scope,
@@ -160,7 +172,6 @@ fun TapSubtitleDemoScreen() {
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var autoOpenOverlay by remember { mutableStateOf(true) }
 
-    // Tự cập nhật trạng thái quyền Overlay ngay khi quay lại từ phần Cài đặt
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -183,6 +194,31 @@ fun TapSubtitleDemoScreen() {
             Uri.parse("package:${context.packageName}")
         )
         runCatching { context.startActivity(intent) }
+    }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            FlashcardService.start(context)
+        }
+    }
+
+    val toggleFlashcardService: (Boolean) -> Unit = { enable ->
+        if (enable) {
+            val needNotifyPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            if (needNotifyPerm) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                FlashcardService.start(context)
+            }
+        } else {
+            FlashcardService.stop(context)
+        }
     }
 
     val zipPickerLauncher = rememberLauncherForActivityResult(
@@ -276,6 +312,7 @@ fun TapSubtitleDemoScreen() {
     }
 
     LaunchedEffect(context) {
+        VocabRepository.init(context)
         VoskModelManager.refreshStatus(context)
     }
 
@@ -283,7 +320,6 @@ fun TapSubtitleDemoScreen() {
         translator.ensureModelDownloaded()
     }
 
-    // Khi phiên thu thật đang chạy -> tự chuyển khung phụ đề chính sang chế độ Real Live
     LaunchedEffect(captureState.isCapturing) {
         if (captureState.isCapturing) {
             isSimPlaying = false
@@ -329,6 +365,8 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
+    val savedIds = remember(savedVocab) { savedVocab.map { it.id }.toSet() }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = Color(0xFF10131A)
@@ -341,7 +379,7 @@ fun TapSubtitleDemoScreen() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.5",
+                text = "SubTap v0.6",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -397,13 +435,57 @@ fun TapSubtitleDemoScreen() {
                 onStop = { AudioCaptureService.stop(context) }
             )
 
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Thẻ 4: Sổ từ vựng & Flashcard màn hình khóa (mới ở v0.6)
+            VocabAndFlashcardCard(
+                savedVocab = savedVocab,
+                intervalMinutes = flashcardInterval,
+                isFlashcardRunning = isFlashcardRunning,
+                currentFlashcard = currentFlashcard,
+                isTtsReady = isTtsReady,
+                isModelReady = modelStatus is ModelStatus.Ready,
+                onToggleFlashcard = toggleFlashcardService,
+                onUpdateInterval = { mins ->
+                    VocabRepository.setIntervalMinutes(context, mins)
+                    if (isFlashcardRunning) {
+                        FlashcardService.refreshInterval(context)
+                    }
+                },
+                onNextCardNow = { FlashcardService.nextWord(context) },
+                onSeedStarter = { VocabRepository.seedStarterWords(context) },
+                onAddManualWord = { word, meaning ->
+                    scope.launch {
+                        val key = VocabRepository.normalizeId(word)
+                        val dict = SharedWordDictionary.lookupWord(key)
+                        val resolvedMeaning = meaning.trim().ifBlank {
+                            dict?.meaning ?: translator.translate(word.trim())
+                        }
+                        if (resolvedMeaning.isNotBlank()) {
+                            VocabRepository.addOrUpdate(
+                                context,
+                                SavedVocabItem(
+                                    id = key,
+                                    word = dict?.word ?: word.trim(),
+                                    ipa = dict?.ipa.orEmpty(),
+                                    partOfSpeech = dict?.partOfSpeech.orEmpty(),
+                                    meaning = resolvedMeaning
+                                )
+                            )
+                        }
+                    }
+                },
+                onSpeakWord = speakWord,
+                onRemoveWord = { id -> VocabRepository.remove(context, id) }
+            )
+
             Spacer(modifier = Modifier.height(20.dp))
 
             Text(
                 text = when (displayMode) {
-                    DisplayMode.REAL_LIVE -> "Phụ đề trực tiếp từ âm thanh máy (chạm từ để tra nghĩa)"
-                    DisplayMode.SIMULATION -> "Chế độ giả lập Live: chạm từ bất kỳ để giữ câu & xem nghĩa"
-                    DisplayMode.STATIC -> "Chạm vào bất kỳ từ tiếng Anh nào để dịch & nghe phát âm"
+                    DisplayMode.REAL_LIVE -> "Phụ đề trực tiếp từ âm thanh máy (chạm từ để tra & lưu)"
+                    DisplayMode.SIMULATION -> "Chế độ giả lập Live: chạm từ bất kỳ để giữ câu & lưu từ"
+                    DisplayMode.STATIC -> "Chạm vào bất kỳ từ tiếng Anh nào để dịch, nghe & lưu"
                 },
                 color = Color(0xFF9AA4B2),
                 style = MaterialTheme.typography.bodyMedium,
@@ -428,7 +510,7 @@ fun TapSubtitleDemoScreen() {
                 ) {
                     Text(
                         text = prev.english,
-                        color = Color(0xFF7D8798),
+                        color = Color(0xFF8C9AB0),
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
                     )
@@ -454,9 +536,11 @@ fun TapSubtitleDemoScreen() {
                     isFrozen = false,
                     isTtsReady = isTtsReady,
                     modelStatus = modelStatus,
+                    savedWordIds = savedIds,
                     wordTranslationCache = wordTranslationCache,
                     translateWord = { translator.translate(it) },
                     onSpeakWord = speakWord,
+                    onToggleSaveWord = { item -> VocabRepository.toggleSave(context, item) },
                     onLookupStart = {},
                     onLookupEnd = {}
                 )
@@ -489,9 +573,11 @@ fun TapSubtitleDemoScreen() {
                     isFrozen = activeLiveState.isEffectivelyFrozen,
                     isTtsReady = isTtsReady,
                     modelStatus = modelStatus,
+                    savedWordIds = savedIds,
                     wordTranslationCache = wordTranslationCache,
                     translateWord = { translator.translate(it) },
                     onSpeakWord = speakWord,
+                    onToggleSaveWord = { item -> VocabRepository.toggleSave(context, item) },
                     onLookupStart = {
                         if (displayMode == DisplayMode.SIMULATION) {
                             simController.freezeForWordLookup()
@@ -597,6 +683,373 @@ fun TapSubtitleDemoScreen() {
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VocabAndFlashcardCard(
+    savedVocab: List<SavedVocabItem>,
+    intervalMinutes: Int,
+    isFlashcardRunning: Boolean,
+    currentFlashcard: SavedVocabItem?,
+    isTtsReady: Boolean,
+    isModelReady: Boolean,
+    onToggleFlashcard: (Boolean) -> Unit,
+    onUpdateInterval: (Int) -> Unit,
+    onNextCardNow: () -> Unit,
+    onSeedStarter: () -> Unit,
+    onAddManualWord: (word: String, meaning: String) -> Unit,
+    onSpeakWord: (String) -> Unit,
+    onRemoveWord: (String) -> Unit
+) {
+    var customMinuteInput by remember(intervalMinutes) { mutableStateOf(intervalMinutes.toString()) }
+    var showAddForm by remember { mutableStateOf(false) }
+    var showVocabList by remember { mutableStateOf(false) }
+    var manualWord by remember { mutableStateOf("") }
+    var manualMeaning by remember { mutableStateOf("") }
+
+    val quickIntervals = listOf(1, 3, 5, 10, 15, 30)
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
+        border = BorderStroke(1.dp, Color(0xFF2D3548))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Sổ từ vựng & Flashcard khóa",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "${savedVocab.size} từ đã lưu",
+                    color = if (savedVocab.isNotEmpty()) Color(0xFF7BE0A8) else Color(0xFFFFE066),
+                    fontSize = 12.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Flashcard trên màn hình khóa",
+                        color = Color(0xFFE4E9F2),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = if (isFlashcardRunning) {
+                            "Đang hiện ngẫu nhiên • đổi mỗi $intervalMinutes phút"
+                        } else {
+                            "Tự đổi từ ngẫu nhiên mỗi $intervalMinutes phút ở thông báo"
+                        },
+                        color = if (isFlashcardRunning) Color(0xFF7BE0A8) else Color(0xFF8C97AA),
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = isFlashcardRunning,
+                    onCheckedChange = onToggleFlashcard,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF10131A),
+                        checkedTrackColor = Color(0xFF7BE0A8)
+                    )
+                )
+            }
+
+            if (isFlashcardRunning && currentFlashcard != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF222938))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Đang hiện: ${currentFlashcard.word}",
+                            color = Color(0xFFFFE066),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = currentFlashcard.meaning,
+                            color = Color(0xFFD5DCE6),
+                            fontSize = 12.sp
+                        )
+                    }
+                    TextButton(
+                        onClick = onNextCardNow,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Đổi từ", color = Color(0xFF9EC5FE), fontSize = 12.sp)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "Thời gian đổi từ ngẫu nhiên (phút):",
+                color = Color(0xFFAAB4C4),
+                fontSize = 12.sp
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                quickIntervals.forEach { mins ->
+                    val active = intervalMinutes == mins
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) Color(0xFFFFE066) else Color(0xFF252D3D))
+                            .clickable { onUpdateInterval(mins) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "${mins}p",
+                            color = if (active) Color(0xFF10131A) else Color(0xFFD5DCE6),
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = customMinuteInput,
+                    onValueChange = { input ->
+                        if (input.length <= 3 && input.all { it.isDigit() }) {
+                            customMinuteInput = input
+                        }
+                    },
+                    label = { Text("Tự nhập số phút (1–240)", fontSize = 11.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFFFFE066),
+                        unfocusedBorderColor = Color(0xFF394154),
+                        focusedLabelColor = Color(0xFFFFE066),
+                        unfocusedLabelColor = Color(0xFF8C97AA),
+                        cursorColor = Color(0xFFFFE066)
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = {
+                        val parsed = customMinuteInput.toIntOrNull()
+                        if (parsed != null && parsed >= 1) {
+                            onUpdateInterval(parsed)
+                        }
+                    }
+                ) {
+                    Text("Áp dụng", color = Color.White, fontSize = 12.sp)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(onClick = { showVocabList = !showVocabList }) {
+                    Text(
+                        text = if (showVocabList) "Ẩn sổ từ" else "Xem sổ (${savedVocab.size})",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                }
+                OutlinedButton(onClick = { showAddForm = !showAddForm }) {
+                    Text(
+                        text = if (showAddForm) "Đóng" else "+ Thêm từ",
+                        color = Color(0xFFFFE066),
+                        fontSize = 12.sp
+                    )
+                }
+                if (savedVocab.isEmpty()) {
+                    TextButton(
+                        onClick = onSeedStarter,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("Nạp 6 từ mẫu", color = Color(0xFF9EC5FE), fontSize = 12.sp)
+                    }
+                }
+            }
+
+            if (showAddForm) {
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = manualWord,
+                    onValueChange = { manualWord = it },
+                    label = { Text("Từ tiếng Anh (vd: consistent)", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFFFFE066),
+                        unfocusedBorderColor = Color(0xFF394154),
+                        focusedLabelColor = Color(0xFFFFE066),
+                        unfocusedLabelColor = Color(0xFF8C97AA),
+                        cursorColor = Color(0xFFFFE066)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = manualMeaning,
+                    onValueChange = { manualMeaning = it },
+                    label = {
+                        Text(
+                            text = if (isModelReady) {
+                                "Nghĩa tiếng Việt (để trống để tự dịch)"
+                            } else {
+                                "Nghĩa tiếng Việt"
+                            },
+                            fontSize = 12.sp
+                        )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(0xFFFFE066),
+                        unfocusedBorderColor = Color(0xFF394154),
+                        focusedLabelColor = Color(0xFFFFE066),
+                        unfocusedLabelColor = Color(0xFF8C97AA),
+                        cursorColor = Color(0xFFFFE066)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        if (manualWord.isNotBlank()) {
+                            onAddManualWord(manualWord, manualMeaning)
+                            manualWord = ""
+                            manualMeaning = ""
+                            showAddForm = false
+                            showVocabList = true
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFFE066),
+                        contentColor = Color(0xFF10131A)
+                    )
+                ) {
+                    Text("Lưu vào sổ từ vựng", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            }
+
+            if (showVocabList) {
+                Spacer(modifier = Modifier.height(10.dp))
+                if (savedVocab.isEmpty()) {
+                    Text(
+                        text = "Chưa có từ nào. Khi xem live, chạm vào một từ tiếng Anh rồi bấm \"⭐ Lưu vào sổ\" hoặc bấm \"Nạp 6 từ mẫu\" để thử ngay.",
+                        color = Color(0xFF8C97AA),
+                        fontSize = 12.sp
+                    )
+                } else {
+                    savedVocab.forEachIndexed { idx, item ->
+                        if (idx > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp)
+                                    .height(1.dp)
+                                    .background(Color(0xFF262E3F))
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = buildString {
+                                        append(item.word)
+                                        if (item.ipa.isNotBlank()) append("  ${item.ipa}")
+                                    },
+                                    color = Color(0xFFFFE066),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (item.partOfSpeech.isNotBlank()) {
+                                        "(${item.partOfSpeech}) ${item.meaning}"
+                                    } else {
+                                        item.meaning
+                                    },
+                                    color = Color.White,
+                                    fontSize = 13.sp
+                                )
+                                if (item.exampleSentence.isNotBlank()) {
+                                    Text(
+                                        text = "\"${item.exampleSentence}\"",
+                                        color = Color(0xFF8C97AA),
+                                        fontSize = 11.sp,
+                                        fontStyle = FontStyle.Italic
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { onSpeakWord(item.word) },
+                                    enabled = isTtsReady,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("🔊", fontSize = 14.sp)
+                                }
+                                TextButton(
+                                    onClick = { onRemoveWord(item.id) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("✕", color = Color(0xFFFF9B9B), fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Mẹo Redmi/Xiaomi: để Flashcard hiện rõ ngoài màn hình khóa, vào Cài đặt → Ứng dụng → SubTap → Thông báo → bật \"Thông báo trên màn hình khóa\".",
+                color = Color(0xFF7D8798),
+                fontSize = 11.sp
+            )
         }
     }
 }
@@ -1147,9 +1600,11 @@ fun InteractiveSubtitleBox(
     isFrozen: Boolean,
     isTtsReady: Boolean,
     modelStatus: ModelStatus,
+    savedWordIds: Set<String>,
     wordTranslationCache: MutableMap<String, String>,
     translateWord: suspend (String) -> String,
     onSpeakWord: (String) -> Unit,
+    onToggleSaveWord: (SavedVocabItem) -> Boolean,
     onLookupStart: () -> Unit,
     onLookupEnd: () -> Unit,
     modifier: Modifier = Modifier
@@ -1160,6 +1615,10 @@ fun InteractiveSubtitleBox(
         val tail = SharedWordDictionary.tokenizeSentence(liveTailEnglish)
             .map { StyledWordToken(it, isLiveTail = true) }
         stable + tail
+    }
+
+    val currentSentenceFull = remember(stableEnglish, liveTailEnglish) {
+        listOf(stableEnglish, liveTailEnglish).filter { it.isNotBlank() }.joinToString(" ")
     }
 
     var selectedIndex by remember { mutableStateOf<Int?>(null) }
@@ -1259,6 +1718,9 @@ fun InteractiveSubtitleBox(
                                 }
                             }
 
+                            val resolvedMeaning = dictEntry?.meaning ?: mlMeaning.orEmpty()
+                            val isSaved = token.lookupKey in savedWordIds
+
                             Popup(
                                 popupPositionProvider = positionProvider,
                                 onDismissRequest = {
@@ -1274,7 +1736,23 @@ fun InteractiveSubtitleBox(
                                     isTranslating = isTranslatingWord,
                                     isModelReady = modelStatus is ModelStatus.Ready,
                                     isTtsReady = isTtsReady,
+                                    isSaved = isSaved,
+                                    canSave = resolvedMeaning.isNotBlank(),
                                     onSpeak = { onSpeakWord(dictEntry?.word ?: token.lookupKey) },
+                                    onToggleSave = {
+                                        if (resolvedMeaning.isNotBlank()) {
+                                            onToggleSaveWord(
+                                                SavedVocabItem(
+                                                    id = token.lookupKey,
+                                                    word = dictEntry?.word ?: token.lookupKey,
+                                                    ipa = dictEntry?.ipa.orEmpty(),
+                                                    partOfSpeech = dictEntry?.partOfSpeech.orEmpty(),
+                                                    meaning = resolvedMeaning,
+                                                    exampleSentence = currentSentenceFull
+                                                )
+                                            )
+                                        }
+                                    },
                                     onDismiss = {
                                         selectedIndex = null
                                         onLookupEnd()
@@ -1306,11 +1784,14 @@ private fun WordTranslationPopupCard(
     isTranslating: Boolean,
     isModelReady: Boolean,
     isTtsReady: Boolean,
+    isSaved: Boolean,
+    canSave: Boolean,
     onSpeak: () -> Unit,
+    onToggleSave: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Card(
-        modifier = Modifier.widthIn(min = 225.dp, max = 300.dp),
+        modifier = Modifier.widthIn(min = 235.dp, max = 305.dp),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF1F2430)),
         border = BorderStroke(1.dp, Color(0xFF394154)),
@@ -1322,29 +1803,13 @@ private fun WordTranslationPopupCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = entry?.word ?: queryWord,
-                        color = Color(0xFFFFE066),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    TextButton(
-                        onClick = onSpeak,
-                        enabled = isTtsReady,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF2B3242))
-                    ) {
-                        Text(
-                            text = if (isTtsReady) "🔊 Nghe" else "Đang nạp loa",
-                            color = if (isTtsReady) Color(0xFF9EC5FE) else Color(0xFF7D8798),
-                            fontSize = 12.sp
-                        )
-                    }
-                }
+                Text(
+                    text = entry?.word ?: queryWord,
+                    color = Color(0xFFFFE066),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
                 TextButton(
                     onClick = onDismiss,
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
@@ -1353,7 +1818,7 @@ private fun WordTranslationPopupCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             when {
                 entry != null -> {
@@ -1411,6 +1876,44 @@ private fun WordTranslationPopupCard(
                         text = "Chưa có nghĩa cho từ này.",
                         color = Color(0xFFD5DCE6),
                         fontSize = 13.sp
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = onSpeak,
+                    enabled = isTtsReady,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF2B3242))
+                ) {
+                    Text(
+                        text = if (isTtsReady) "🔊 Nghe" else "Đang nạp loa",
+                        color = if (isTtsReady) Color(0xFF9EC5FE) else Color(0xFF7D8798),
+                        fontSize = 12.sp
+                    )
+                }
+
+                TextButton(
+                    onClick = onToggleSave,
+                    enabled = canSave,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSaved) Color(0xFF1D382B) else Color(0xFF2B3242))
+                ) {
+                    Text(
+                        text = if (isSaved) "✓ Đã lưu" else "⭐ Lưu vào sổ",
+                        color = when {
+                            !canSave -> Color(0xFF7D8798)
+                            isSaved -> Color(0xFF7BE0A8)
+                            else -> Color(0xFFFFE066)
+                        },
+                        fontSize = 12.sp
                     )
                 }
             }
