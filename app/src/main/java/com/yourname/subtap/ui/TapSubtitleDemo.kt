@@ -98,6 +98,7 @@ import com.yourname.subtap.engine.TranscriptHistoryItem
 import com.yourname.subtap.engine.VoskModelManager
 import com.yourname.subtap.engine.VoskModelState
 import com.yourname.subtap.flashcard.FlashcardService
+import com.yourname.subtap.overlay.ScreenTapTranslateHub
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -159,6 +160,9 @@ fun TapSubtitleDemoScreen() {
     val isFlashcardRunning by VocabRepository.isFlashcardRunning.collectAsState()
     val currentFlashcard by VocabRepository.currentFlashcard.collectAsState()
 
+    val isScreenTapConnected by ScreenTapTranslateHub.isServiceConnected.collectAsState()
+    val isScreenTapBubbleEnabled by ScreenTapTranslateHub.isBubbleEnabled.collectAsState()
+
     val simController = remember(scope, translator) {
         LiveSubtitleController(
             scope = scope,
@@ -170,12 +174,16 @@ fun TapSubtitleDemoScreen() {
     val wordTranslationCache = remember { mutableStateMapOf<String, String>() }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasAccessibilityPermission by remember {
+        mutableStateOf(ScreenTapTranslateHub.isAccessibilityEnabled(context))
+    }
     var autoOpenOverlay by remember { mutableStateOf(true) }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
+                hasAccessibilityPermission = ScreenTapTranslateHub.isAccessibilityEnabled(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -191,6 +199,18 @@ fun TapSubtitleDemoScreen() {
     val openOverlaySettings: () -> Unit = {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching { context.startActivity(intent) }
+    }
+
+    val openAccessibilitySettings: () -> Unit = {
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+    }
+
+    val openAppDetailsSettings: () -> Unit = {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:${context.packageName}")
         )
         runCatching { context.startActivity(intent) }
@@ -313,6 +333,7 @@ fun TapSubtitleDemoScreen() {
 
     LaunchedEffect(context) {
         VocabRepository.init(context)
+        ScreenTapTranslateHub.init(context)
         VoskModelManager.refreshStatus(context)
     }
 
@@ -379,7 +400,7 @@ fun TapSubtitleDemoScreen() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.6",
+                text = "SubTap v0.7",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -426,7 +447,20 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Thẻ 3: Thu âm nội bộ + điều khiển phiên Live
+            // Thẻ 3 (Mới ở v0.7): Kính lúp chạm dịch màn hình 2 chiều (TikTok, Facebook, Zalo...)
+            ScreenTapTranslateCard(
+                isEnabled = isScreenTapConnected || hasAccessibilityPermission,
+                isBubbleOn = isScreenTapBubbleEnabled,
+                onToggleBubble = { enabled ->
+                    ScreenTapTranslateHub.setBubbleEnabled(context, enabled)
+                },
+                onOpenAccessibility = openAccessibilitySettings,
+                onOpenAppDetails = openAppDetailsSettings
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Thẻ 4: Thu âm nội bộ + điều khiển phiên Live
             AudioCaptureTestCard(
                 state = captureState,
                 isVoskReady = voskState is VoskModelState.Ready,
@@ -437,7 +471,7 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Thẻ 4: Sổ từ vựng & Flashcard màn hình khóa (mới ở v0.6)
+            // Thẻ 5: Sổ từ vựng & Flashcard màn hình khóa
             VocabAndFlashcardCard(
                 savedVocab = savedVocab,
                 intervalMinutes = flashcardInterval,
@@ -559,9 +593,9 @@ fun TapSubtitleDemoScreen() {
                         }
                     }
                     activeLiveState.fullEnglishText.isBlank() -> "Bấm \"Phát\" để chạy giả lập từng từ..."
-                    modelStatus is ModelStatus.Downloading -> "Đang tải gói dịch Anh–Việt..."
+                    modelStatus is ModelStatus.Downloading -> "Đang tải gói dịch Anh ⇄ Việt..."
                     modelStatus is ModelStatus.Ready -> "Đang dịch..."
-                    else -> "Cần tải gói dịch Anh–Việt để dịch tự động."
+                    else -> "Cần tải gói dịch Anh ⇄ Việt để dịch tự động."
                 }
                 InteractiveSubtitleBox(
                     utteranceId = activeLiveState.utteranceId,
@@ -683,6 +717,102 @@ fun TapSubtitleDemoScreen() {
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun ScreenTapTranslateCard(
+    isEnabled: Boolean,
+    isBubbleOn: Boolean,
+    onToggleBubble: (Boolean) -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onOpenAppDetails: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF181D27)),
+        border = BorderStroke(1.dp, Color(0xFF2D3548))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Chạm dịch màn hình 2 chiều (🔍)",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (isEnabled) "● Đã bật" else "Chưa bật",
+                    color = if (isEnabled) Color(0xFF7BE0A8) else Color(0xFFFFE066),
+                    fontSize = 12.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "Dùng trên bình luận TikTok, Facebook, Zalo: chạm từ tiếng Anh dịch sang Việt; chạm câu tiếng Việt dịch cả câu sang Anh.",
+                color = Color(0xFFAAB4C4),
+                fontSize = 12.sp
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (!isEnabled) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onOpenAccessibility,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFFFE066),
+                            contentColor = Color(0xFF10131A)
+                        )
+                    ) {
+                        Text("Bật trong Trợ năng", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                    OutlinedButton(onClick = onOpenAppDetails) {
+                        Text("Mở thông tin app", color = Color.White, fontSize = 12.sp)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Mẹo Redmi/Android 13+: nếu máy báo \"Cài đặt bị hạn chế\" khi bật Trợ năng, bấm \"Mở thông tin app\" → dấu 3 chấm (⋮) góc trên phải → Cho phép cài đặt bị hạn chế, rồi quay lại bật SubTap trong Ứng dụng đã tải xuống.",
+                    color = Color(0xFF7D8798),
+                    fontSize = 11.sp
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Hiện nút kính lúp nổi (🔍) trên màn hình",
+                        color = Color(0xFFD5DCE6),
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = isBubbleOn,
+                        onCheckedChange = onToggleBubble,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF10131A),
+                            checkedTrackColor = Color(0xFF7BE0A8)
+                        )
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Cách dùng: chạm 🔍 rồi chạm thẳng vào chữ — hoặc kéo thả 🔍 đặt lên từ/câu cần dịch.",
+                    color = Color(0xFF7D8798),
+                    fontSize = 11.sp
+                )
+            }
         }
     }
 }
@@ -976,7 +1106,7 @@ private fun VocabAndFlashcardCard(
                 Spacer(modifier = Modifier.height(10.dp))
                 if (savedVocab.isEmpty()) {
                     Text(
-                        text = "Chưa có từ nào. Khi xem live, chạm vào một từ tiếng Anh rồi bấm \"⭐ Lưu vào sổ\" hoặc bấm \"Nạp 6 từ mẫu\" để thử ngay.",
+                        text = "Chưa có từ nào. Khi xem live hoặc chạm dịch từ tiếng Anh, bấm \"⭐ Lưu vào sổ\" hoặc bấm \"Nạp 6 từ mẫu\" để thử ngay.",
                         color = Color(0xFF8C97AA),
                         fontSize = 12.sp
                     )
@@ -1535,17 +1665,17 @@ private fun ModelStatusBanner(
         is ModelStatus.Idle -> Triple(
             Color(0xFF232936),
             Color(0xFFAAB4C4),
-            "Đang khởi tạo bộ dịch Anh–Việt..."
+            "Đang khởi tạo bộ dịch 2 chiều Anh ⇄ Việt..."
         )
         is ModelStatus.Downloading -> Triple(
             Color(0xFF263044),
             Color(0xFF9EC5FE),
-            "Đang tải gói dịch offline (~30 MB, chỉ 1 lần)..."
+            "Đang tải gói dịch offline Anh ⇄ Việt (~30 MB, chỉ 1 lần)..."
         )
         is ModelStatus.Ready -> Triple(
             Color(0xFF1A3327),
             Color(0xFF7BE0A8),
-            "● Đã sẵn sàng dịch offline (Anh → Việt)"
+            "● Đã sẵn sàng dịch offline (Anh ⇄ Việt)"
         )
         is ModelStatus.Error -> Triple(
             Color(0xFF3A2024),
@@ -1866,7 +1996,7 @@ private fun WordTranslationPopupCard(
                 }
                 !isModelReady -> {
                     Text(
-                        text = "Chưa tải xong gói dịch Anh–Việt. Hãy chờ thanh trạng thái chuyển xanh rồi chạm lại.",
+                        text = "Chưa tải xong gói dịch Anh ⇄ Việt. Hãy chờ thanh trạng thái chuyển xanh rồi chạm lại.",
                         color = Color(0xFFD5DCE6),
                         fontSize = 13.sp
                     )
