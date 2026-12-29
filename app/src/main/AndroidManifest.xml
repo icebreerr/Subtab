@@ -36,25 +36,12 @@
             android:foregroundServiceType="mediaProjection" />
 
         <service
-            android:name=".engine.VocabFlashcardService"
+            android:name=".flashcard.FlashcardService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Hiển thị ngẫu nhiên flashcard từ vựng trên màn hình khóa theo chu kỳ do người dùng chọn" />
-        </service>
-
-        <service
-            android:name=".engine.TapTranslateAccessibilityService"
-            android:exported="true"
-            android:label="SubTap Dịch chạm 2 chiều"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
+                android:value="Display periodic vocabulary flashcards on lock screen notification" />
         </service>
     </application>
 
