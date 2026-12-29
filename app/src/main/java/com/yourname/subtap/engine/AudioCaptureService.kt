@@ -28,6 +28,7 @@ import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.yourname.subtap.MainActivity
+import com.yourname.subtap.data.VocabRepository
 import com.yourname.subtap.overlay.OverlaySubtitleController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +73,6 @@ data class AudioCaptureState(
     val errorMessage: String? = null
 )
 
-/** Kênh trạng thái chung giữa AudioCaptureService, cửa sổ nổi và giao diện Compose. */
 object AudioCaptureHub {
     private val _state = MutableStateFlow(AudioCaptureState())
     val state: StateFlow<AudioCaptureState> = _state.asStateFlow()
@@ -200,7 +200,6 @@ object AudioCaptureHub {
     }
 }
 
-/** Đưa luồng PCM bất kỳ tần số nào về chuẩn 16 kHz, 16-bit mono little-endian cho Vosk. */
 private class PcmResamplerTo16k(private val srcRate: Int) {
     private var remainderCount = 0
     private val remainder = IntArray(3)
@@ -320,6 +319,7 @@ class AudioCaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        VocabRepository.init(applicationContext)
         createNotificationChannel()
 
         translator = OfflineEnViTranslator()
@@ -366,6 +366,12 @@ class AudioCaptureService : Service() {
                     tts?.speak(word, TextToSpeech.QUEUE_FLUSH, null, "subtap_overlay_word")
                 }
             },
+            onToggleSaveWord = { item ->
+                VocabRepository.toggleSave(applicationContext, item)
+            },
+            isWordSaved = { key ->
+                VocabRepository.isSaved(key)
+            },
             onTogglePause = {
                 liveController.setManualPaused(!liveController.uiState.value.isManuallyPaused)
             },
@@ -374,7 +380,6 @@ class AudioCaptureService : Service() {
             }
         )
 
-        // Đồng bộ trạng thái phụ đề live sang cả cửa sổ nổi và màn hình chính
         serviceScope.launch {
             liveController.uiState.collect { state ->
                 AudioCaptureHub.updateLiveSubtitle(state)
@@ -382,7 +387,6 @@ class AudioCaptureService : Service() {
             }
         }
 
-        // Lắng nghe chữ nhận diện từ Vosk trên Main thread
         serviceScope.launch {
             AudioCaptureHub.speechEvents.collect { event ->
                 when (event) {
@@ -797,7 +801,6 @@ class AudioCaptureService : Service() {
             AudioCaptureHub.markStopped()
         }
 
-        // Cho phép luồng Vosk chốt nốt vài từ cuối (~500 ms) trước khi đóng Service
         if (worker != null && worker.isAlive) {
             thread(start = true, name = "SubTapFlushStop") {
                 runCatching { worker.join(550L) }
