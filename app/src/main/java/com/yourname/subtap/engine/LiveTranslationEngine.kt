@@ -1,19 +1,26 @@
 package com.yourname.subtap.engine
 
+import android.content.Context
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -22,6 +29,65 @@ sealed interface ModelStatus {
     data object Downloading : ModelStatus
     data object Ready : ModelStatus
     data class Error(val message: String) : ModelStatus
+}
+
+/** Lưu cấu hình chế độ dịch mượt AI (tùy chọn) trên máy. */
+object TranslationConfigHub {
+    private const val PREFS_NAME = "subtap_translation_prefs"
+    private const val KEY_USE_AI = "use_ai_smooth"
+    private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+
+    @Volatile
+    private var initialized = false
+
+    private val _useAiSmooth = MutableStateFlow(false)
+    val useAiSmooth: StateFlow<Boolean> = _useAiSmooth.asStateFlow()
+
+    private val _apiKey = MutableStateFlow("")
+    val apiKey: StateFlow<String> = _apiKey.asStateFlow()
+
+    private val _lastAiError = MutableStateFlow<String?>(null)
+    val lastAiError: StateFlow<String?> = _lastAiError.asStateFlow()
+
+    private val _configVersion = MutableStateFlow(0L)
+    val configVersion: StateFlow<Long> = _configVersion.asStateFlow()
+
+    fun init(context: Context) {
+        if (initialized) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        _useAiSmooth.value = prefs.getBoolean(KEY_USE_AI, false)
+        _apiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+        initialized = true
+    }
+
+    fun setUseAiSmooth(context: Context, enabled: Boolean) {
+        init(context)
+        _useAiSmooth.value = enabled
+        _lastAiError.value = null
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_USE_AI, enabled)
+            .apply()
+        _configVersion.value = _configVersion.value + 1
+    }
+
+    fun setApiKey(context: Context, rawKey: String) {
+        init(context)
+        val clean = rawKey.trim()
+        _apiKey.value = clean
+        _lastAiError.value = null
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GEMINI_API_KEY, clean)
+            .apply()
+        _configVersion.value = _configVersion.value + 1
+    }
+
+    internal fun reportAiError(message: String?) {
+        _lastAiError.value = message
+    }
 }
 
 private suspend fun Task<Void>.awaitVoid() = suspendCancellableCoroutine<Unit> { cont ->
@@ -39,8 +105,10 @@ private suspend fun Task<String>.awaitString(): String = suspendCancellableCorou
 }
 
 /**
- * Bộ dịch 2 chiều Anh <-> Việt chạy hoàn toàn trên thiết bị bằng Google ML Kit.
- * (ML Kit dùng chung 2 gói ngôn ngữ EN và VI cho cả 2 chiều nên không tốn thêm dung lượng.)
+ * Bộ dịch 2 chiều Anh <-> Việt:
+ * - Mặc định chạy hoàn toàn offline bằng Google ML Kit (có tiền xử lý khẩu ngữ Việt).
+ * - Tùy chọn bật Dịch mượt AI (Gemini API) cho câu khẩu ngữ Zalo/Facebook tự nhiên như người bản xứ,
+ *   tự động rơi về offline nếu mất mạng hoặc chưa có API key.
  */
 class OfflineEnViTranslator {
     private val enToViTranslator = Translation.getClient(
@@ -82,7 +150,7 @@ class OfflineEnViTranslator {
         }
     }
 
-    /** Dịch Anh -> Việt (có tự xử lý dự phòng khi từ lẻ bị sai chính tả nhẹ như accidently). */
+    /** Dịch offline Anh -> Việt (giữ tốc độ tức thì cho phụ đề livestream). */
     suspend fun translate(text: String): String {
         val cleaned = text.trim()
         if (isClosed || cleaned.isEmpty() || _modelStatus.value !is ModelStatus.Ready) {
@@ -97,16 +165,11 @@ class OfflineEnViTranslator {
             return direct
         }
 
-        // Nếu chỉ là 1 từ lẻ mà ML Kit trả lại y hệt chữ gốc, thử vài biến thể chính tả/từ gốc
         if (!cleaned.contains(' ')) {
             val lower = cleaned.lowercase()
             val candidates = buildList {
-                if (lower.endsWith("tly") && lower.length > 5) {
-                    add(lower.dropLast(2) + "ally")
-                }
-                if (lower.endsWith("icly") && lower.length > 5) {
-                    add(lower.dropLast(2) + "ally")
-                }
+                if (lower.endsWith("tly") && lower.length > 5) add(lower.dropLast(2) + "ally")
+                if (lower.endsWith("icly") && lower.length > 5) add(lower.dropLast(2) + "ally")
                 if (lower.endsWith("ly") && lower.length > 5 && !lower.endsWith("ally")) {
                     add(lower.dropLast(2) + "ally")
                 }
@@ -118,9 +181,7 @@ class OfflineEnViTranslator {
                     add(lower.removeSuffix("ed"))
                     add(lower.removeSuffix("ed") + "e")
                 }
-                if (lower.endsWith("s") && lower.length > 3) {
-                    add(lower.removeSuffix("s"))
-                }
+                if (lower.endsWith("s") && lower.length > 3) add(lower.removeSuffix("s"))
             }.distinct()
 
             for (cand in candidates) {
@@ -141,16 +202,115 @@ class OfflineEnViTranslator {
         return direct
     }
 
-    /** Dịch Việt -> Anh (dùng cho cả câu tiếng Việt trên Zalo, Facebook...). */
+    /** Dịch offline Việt -> Anh kèm chuẩn hóa nhẹ khẩu ngữ & viết tắt phổ biến. */
     suspend fun translateViToEn(text: String): String {
         val cleaned = text.trim()
         if (isClosed || cleaned.isEmpty() || _modelStatus.value !is ModelStatus.Ready) {
             return ""
         }
+        val normalized = normalizeColloquialVietnameseForMt(cleaned)
         return try {
-            viToEnTranslator.translate(cleaned).awaitString().trim()
+            viToEnTranslator.translate(normalized).awaitString().trim()
         } catch (_: Exception) {
             ""
+        }
+    }
+
+    /**
+     * Dịch thông minh cho màn hình song ngữ:
+     * - Nếu người dùng bật Dịch mượt AI + đã nhập Gemini API Key -> dịch mượt tự nhiên.
+     * - Nếu tắt, không có key hoặc mất mạng -> tự động rơi về ML Kit offline.
+     * Trả về Pair(bản dịch, đã dùng AI mượt hay không).
+     */
+    suspend fun translateSmart(text: String, isViToEn: Boolean): Pair<String, Boolean> {
+        val cleaned = text.trim()
+        if (isClosed || cleaned.isEmpty()) return "" to false
+
+        val useAi = TranslationConfigHub.useAiSmooth.value
+        val key = TranslationConfigHub.apiKey.value
+        if (useAi && key.isNotBlank()) {
+            val aiResult = callGeminiSmoothTranslate(cleaned, isViToEn, key)
+            if (!aiResult.isNullOrBlank()) {
+                TranslationConfigHub.reportAiError(null)
+                return aiResult to true
+            }
+        }
+
+        val offline = if (isViToEn) translateViToEn(cleaned) else translate(cleaned)
+        return offline to false
+    }
+
+    private suspend fun callGeminiSmoothTranslate(
+        text: String,
+        isViToEn: Boolean,
+        apiKey: String
+    ): String? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            val endpoint =
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=$apiKey"
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 7000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+
+            val prompt = if (isViToEn) {
+                "Translate this casual Vietnamese chat message into natural, idiomatic everyday English. " +
+                    "Understand Vietnamese slang, abbreviations, and mild OCR typos. " +
+                    "Reply with ONLY the English translation, no quotes or explanation:\n$text"
+            } else {
+                "Dịch câu/bình luận tiếng Anh sau sang tiếng Việt tự nhiên, mềm mại đúng văn phong giao tiếp mạng xã hội. " +
+                    "Chỉ trả về đúng bản dịch tiếng Việt, không giải thích hay thêm ngoặc kép:\n$text"
+            }
+
+            val body = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", prompt))
+                        )
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("temperature", 0.2)
+                        put("maxOutputTokens", 180)
+                    }
+                )
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(body.toString())
+                writer.flush()
+            }
+
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                TranslationConfigHub.reportAiError("AI tạm không phản hồi (HTTP $code) — đang dùng dịch offline")
+                return@withContext null
+            }
+
+            val respText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = JSONObject(respText)
+            val candidates = json.optJSONArray("candidates") ?: return@withContext null
+            val first = candidates.optJSONObject(0) ?: return@withContext null
+            val content = first.optJSONObject("content") ?: return@withContext null
+            val parts = content.optJSONArray("parts") ?: return@withContext null
+            val out = parts.optJSONObject(0)?.optString("text", "")?.trim()
+                ?.removeSurrounding("\"")
+                ?.trim()
+            if (out.isNullOrBlank()) null else out
+        } catch (_: Exception) {
+            TranslationConfigHub.reportAiError("Không kết nối được AI — đang dùng dịch offline")
+            null
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -159,6 +319,34 @@ class OfflineEnViTranslator {
         isClosed = true
         runCatching { enToViTranslator.close() }
         runCatching { viToEnTranslator.close() }
+    }
+
+    companion object {
+        private val VI_SLANG_RULES: List<Pair<Regex, String>> = listOf(
+            Regex("\\b(tý|tí)\\s+về\\b", RegexOption.IGNORE_CASE) to "lát nữa về",
+            Regex("\\b(tý|tí)\\s+nữa\\b", RegexOption.IGNORE_CASE) to "lát nữa",
+            Regex("^\\s*(tý|tí)\\b", RegexOption.IGNORE_CASE) to "Lát nữa",
+            Regex("\\bvất\\s+cho\\b", RegexOption.IGNORE_CASE) to "đưa cho",
+            Regex("\\bvứt\\s+cho\\b", RegexOption.IGNORE_CASE) to "đưa cho",
+            Regex("\\b(ko|k|kh)\\b", RegexOption.IGNORE_CASE) to "không",
+            Regex("\\b(đc|dc)\\b", RegexOption.IGNORE_CASE) to "được",
+            Regex("\\b(e)\\b", RegexOption.IGNORE_CASE) to "em",
+            Regex("\\b(mng|mn)\\b", RegexOption.IGNORE_CASE) to "mọi người",
+            Regex("\\b(cx)\\b", RegexOption.IGNORE_CASE) to "cũng",
+            Regex("\\b(vs)\\b", RegexOption.IGNORE_CASE) to "với",
+            Regex("\\b(đg|dg)\\b", RegexOption.IGNORE_CASE) to "đang",
+            Regex("\\b(ntn)\\b", RegexOption.IGNORE_CASE) to "như thế nào",
+            Regex("\\b(bt)\\b", RegexOption.IGNORE_CASE) to "bình thường",
+            Regex("\\bquyển\\s+lich\\b", RegexOption.IGNORE_CASE) to "quyển lịch"
+        )
+
+        fun normalizeColloquialVietnameseForMt(input: String): String {
+            var out = input
+            for ((regex, replacement) in VI_SLANG_RULES) {
+                out = regex.replace(out, replacement)
+            }
+            return out.replace(Regex("\\s+"), " ").trim()
+        }
     }
 }
 
