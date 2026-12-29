@@ -69,7 +69,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 import kotlin.math.log10
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -99,6 +101,16 @@ data class AudioCaptureState(
     val statusMessage: String = "Chưa bật thu âm / quét màn hình",
     val sttStatus: String = "Chưa bật nhận diện giọng nói",
     val errorMessage: String? = null
+)
+
+private data class OcrLineBox(
+    val text: String,
+    val box: Rect
+)
+
+private data class CachedTranslation(
+    val text: String,
+    val isAiSmooth: Boolean
 )
 
 private suspend fun Task<Text>.awaitOcrText(): Text = suspendCancellableCoroutine { cont ->
@@ -185,12 +197,12 @@ object AudioCaptureHub {
             activeMode = mode,
             isOverlayVisible = false,
             statusMessage = if (mode == CaptureMode.ZALO_SCREEN) {
-                "Đang quét & dịch tin nhắn Zalo tự động..."
+                "Đang bật dịch màn hình 2 chiều trên mọi ứng dụng..."
             } else {
                 "Đang khởi tạo luồng thu âm nội bộ..."
             },
             sttStatus = if (mode == CaptureMode.ZALO_SCREEN) {
-                "Chế độ dịch màn hình Zalo (OCR offline)"
+                "Chế độ dịch màn hình 2 chiều (toàn màn hình)"
             } else {
                 "Đang kiểm tra mô hình Vosk..."
             },
@@ -235,9 +247,9 @@ object AudioCaptureHub {
                 activeMode = CaptureMode.ZALO_SCREEN,
                 elapsedSeconds = elapsedSeconds,
                 statusMessage = if (messageCount > 0) {
-                    "Đang dịch $messageCount tin nhắn Zalo (${elapsedSeconds}s)"
+                    "Đang dịch $messageCount tin nhắn/bình luận (${elapsedSeconds}s)"
                 } else {
-                    "Đang chờ bạn mở đoạn chat Zalo (${elapsedSeconds}s)..."
+                    "Đang chờ nội dung trên Zalo, Facebook, TikTok... (${elapsedSeconds}s)"
                 },
                 errorMessage = null
             )
@@ -247,7 +259,7 @@ object AudioCaptureHub {
     fun markStopped(message: String? = null) {
         _state.update { prev ->
             val finalMessage = message ?: if (prev.activeMode == CaptureMode.ZALO_SCREEN) {
-                "Đã dừng dịch tin nhắn Zalo"
+                "Đã dừng dịch màn hình song ngữ"
             } else {
                 val rateNote = if (prev.lastSampleRate > 0) " (${prev.lastSampleRate} Hz)" else ""
                 if (prev.hasDetectedAudio) {
@@ -378,8 +390,7 @@ class AudioCaptureService : Service() {
     private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
     private val wordCache = mutableMapOf<String, String>()
-    private val viToEnCache = LinkedHashMap<String, String>()
-    private val enToViCache = LinkedHashMap<String, String>()
+    private val screenTransCache = LinkedHashMap<String, CachedTranslation>()
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
@@ -396,6 +407,7 @@ class AudioCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         VocabRepository.init(applicationContext)
+        TranslationConfigHub.init(applicationContext)
         createNotificationChannel()
 
         translator = OfflineEnViTranslator()
@@ -594,7 +606,7 @@ class AudioCaptureService : Service() {
 
         try {
             val initialTitle = if (mode == CaptureMode.ZALO_SCREEN) {
-                "Đang bật dịch song ngữ Zalo..."
+                "Đang bật dịch song ngữ 2 chiều (mọi app)..."
             } else {
                 "Đang chuẩn bị nghe & dịch nội bộ..."
             }
@@ -644,18 +656,18 @@ class AudioCaptureService : Service() {
         AudioCaptureHub.markStarting(mode)
 
         if (mode == CaptureMode.ZALO_SCREEN) {
-            startZaloScreenPipeline(projection, mySession)
+            startScreenBilingualPipeline(projection, mySession)
         } else {
             startLiveSubPipeline(projection, mySession, showOverlay)
         }
     }
 
-    // ==================== CHẾ ĐỘ 1: DỊCH ZALO SONG NGỮ (KHÔNG CẦN TRỢ NĂNG) ====================
+    // ==================== CHẾ ĐỘ 1: DỊCH MÀN HÌNH 2 CHIỀU TRÊN MỌI APP ====================
 
     @SuppressLint("WrongConstant")
-    private fun startZaloScreenPipeline(projection: MediaProjection, mySession: Long) {
+    private fun startScreenBilingualPipeline(projection: MediaProjection, mySession: Long) {
         if (!Settings.canDrawOverlays(this)) {
-            AudioCaptureHub.setError("Cần bật quyền Hiển thị trên ứng dụng khác (Overlay) để hiện bảng dịch Zalo.")
+            AudioCaptureHub.setError("Cần bật quyền Hiển thị trên ứng dụng khác (Overlay) để hiện bảng song ngữ.")
             stopCapture()
             return
         }
@@ -676,7 +688,7 @@ class AudioCaptureService : Service() {
 
         val display = try {
             projection.createVirtualDisplay(
-                "SubTapZaloScan",
+                "SubTapScreenBilingual",
                 capW,
                 capH,
                 capDpi,
@@ -702,13 +714,21 @@ class AudioCaptureService : Service() {
 
         val startTimeMs = System.currentTimeMillis()
         var lastSignature = ""
+        var seenConfigVersion = TranslationConfigHub.configVersion.value
 
         zaloScanJob?.cancel()
         zaloScanJob = serviceScope.launch {
             while (isActive && isCapturing && sessionCounter == mySession && activeMode == CaptureMode.ZALO_SCREEN) {
-                delay(1100L)
+                delay(1150L)
                 if (!isCapturing || sessionCounter != mySession) break
                 if (isZaloPaused) continue
+
+                val curConfigVersion = TranslationConfigHub.configVersion.value
+                if (curConfigVersion != seenConfigVersion) {
+                    seenConfigVersion = curConfigVersion
+                    screenTransCache.clear()
+                    lastSignature = ""
+                }
 
                 val elapsedSec = ((System.currentTimeMillis() - startTimeMs) / 1000L).toInt()
                 val overlayScreenRect = zaloOverlayController.getOverlayBoundsOnScreen()
@@ -717,9 +737,9 @@ class AudioCaptureService : Service() {
                     grabLatestBitmap(reader, capW, capH)
                 } ?: continue
 
-                val extractedBlocks = try {
+                val extractedMessages = try {
                     withContext(Dispatchers.Default) {
-                        extractChatBlocksFromBitmap(
+                        extractMergedMessagesFromBitmap(
                             bitmap = bitmap,
                             capW = capW,
                             capH = capH,
@@ -736,13 +756,13 @@ class AudioCaptureService : Service() {
 
                 if (!isCapturing || sessionCounter != mySession) break
 
-                val signature = extractedBlocks.joinToString("|")
+                val signature = extractedMessages.joinToString("||")
                 if (signature == lastSignature) {
-                    AudioCaptureHub.updateZaloScanStatus(extractedBlocks.size, elapsedSec)
+                    AudioCaptureHub.updateZaloScanStatus(extractedMessages.size, elapsedSec)
                     continue
                 }
 
-                if (extractedBlocks.isEmpty()) {
+                if (extractedMessages.isEmpty()) {
                     lastSignature = ""
                     AudioCaptureHub.updateZaloScanStatus(0, elapsedSec)
                     continue
@@ -753,24 +773,30 @@ class AudioCaptureService : Service() {
                 }
 
                 val translatedItems = buildList {
-                    for (blockText in extractedBlocks) {
-                        val isPureEn = isClearlyEnglishBlock(blockText)
-                        val translated = if (isPureEn) {
-                            enToViCache[blockText] ?: translator.translate(blockText).also { res ->
-                                if (res.isNotBlank()) putBoundedCache(enToViCache, blockText, res)
-                            }
+                    for (message in extractedMessages) {
+                        val isVi = isVietnameseMessage(message)
+                        val cacheKey = "${if (isVi) "VI" else "EN"}:$message"
+                        val cached = screenTransCache[cacheKey]
+                        val result = if (cached != null) {
+                            cached
                         } else {
-                            viToEnCache[blockText] ?: translator.translateViToEn(blockText).also { res ->
-                                if (res.isNotBlank()) putBoundedCache(viToEnCache, blockText, res)
+                            val (translatedText, usedAi) = translator.translateSmart(message, isViToEn = isVi)
+                            if (translatedText.isNotBlank()) {
+                                val entry = CachedTranslation(translatedText, usedAi)
+                                putBoundedCache(screenTransCache, cacheKey, entry)
+                                entry
+                            } else {
+                                null
                             }
                         }
-                        if (translated.isNotBlank()) {
+                        if (result != null && result.text.isNotBlank()) {
                             add(
                                 BilingualChatItem(
-                                    id = blockText,
-                                    original = blockText,
-                                    translated = translated,
-                                    isViToEn = !isPureEn
+                                    id = cacheKey,
+                                    original = message,
+                                    translated = result.text,
+                                    isViToEn = isVi,
+                                    isAiSmooth = result.isAiSmooth
                                 )
                             )
                         }
@@ -782,7 +808,7 @@ class AudioCaptureService : Service() {
                 zaloOverlayController.renderItems(translatedItems)
                 AudioCaptureHub.updateZaloScanStatus(translatedItems.size, elapsedSec)
                 updateNotification(
-                    "Đang dịch ${translatedItems.size} tin nhắn Zalo (${elapsedSec}s)",
+                    "Đang dịch ${translatedItems.size} tin nhắn/bình luận (${elapsedSec}s)",
                     CaptureMode.ZALO_SCREEN
                 )
             }
@@ -817,7 +843,11 @@ class AudioCaptureService : Service() {
         }
     }
 
-    private suspend fun extractChatBlocksFromBitmap(
+    /**
+     * Quét từng dòng OCR -> lọc bỏ rác thời gian/nút bấm/tên tác giả -> gộp các dòng cùng bong bóng tin nhắn
+     * hoặc cùng đoạn bình luận thành câu đầy đủ rồi mới dịch.
+     */
+    private suspend fun extractMergedMessagesFromBitmap(
         bitmap: Bitmap,
         capW: Int,
         capH: Int,
@@ -831,66 +861,157 @@ class AudioCaptureService : Service() {
 
         val scaledOverlay = overlayScreenRect?.let { r ->
             Rect(
-                (r.left * scaleX).roundToInt() - 8,
-                (r.top * scaleY).roundToInt() - 8,
-                (r.right * scaleX).roundToInt() + 8,
-                (r.bottom * scaleY).roundToInt() + 8
+                (r.left * scaleX).roundToInt() - 10,
+                (r.top * scaleY).roundToInt() - 10,
+                (r.right * scaleX).roundToInt() + 10,
+                (r.bottom * scaleY).roundToInt() + 10
             )
         }
 
-        val minY = (capH * 0.11f).roundToInt()
+        val minY = (capH * 0.09f).roundToInt()
         val maxY = (capH * 0.90f).roundToInt()
 
-        val candidates = mutableListOf<Pair<Int, String>>()
-
+        val validLines = mutableListOf<OcrLineBox>()
         for (block in ocrResult.textBlocks) {
-            val box = block.boundingBox ?: continue
-            val centerY = box.centerY()
-            if (centerY < minY || centerY > maxY) continue
-            if (scaledOverlay != null && Rect.intersects(box, scaledOverlay)) continue
+            for (line in block.lines) {
+                val box = line.boundingBox ?: continue
+                val centerY = box.centerY()
+                if (centerY < minY || centerY > maxY) continue
+                if (scaledOverlay != null && Rect.intersects(box, scaledOverlay)) continue
 
-            val cleaned = block.text
-                .replace('\n', ' ')
-                .replace(Regex("\\s+"), " ")
-                .trim()
-
-            if (shouldIgnoreChatNoise(cleaned)) continue
-            candidates.add(box.top to cleaned)
+                val cleaned = fixVietnameseOcrGlitches(line.text)
+                if (isNoiseLine(cleaned)) continue
+                validLines.add(OcrLineBox(cleaned, box))
+            }
         }
 
-        return candidates
-            .sortedBy { it.first }
-            .map { it.second }
+        if (validLines.isEmpty()) return emptyList()
+
+        // Sắp xếp từ trên xuống dưới, từ trái sang phải
+        validLines.sortWith(compareBy<OcrLineBox> { it.box.top }.thenBy { it.box.left })
+
+        // Gộp các dòng thuộc cùng một tin nhắn / bình luận
+        val mergedGroups = mutableListOf<MutableList<OcrLineBox>>()
+        for (line in validLines) {
+            val prevGroup = mergedGroups.lastOrNull()
+            if (prevGroup != null && shouldMergeIntoSameMessage(prevGroup, line, capW)) {
+                prevGroup.add(line)
+            } else {
+                mergedGroups.add(mutableListOf(line))
+            }
+        }
+
+        return mergedGroups
+            .map { group ->
+                fixVietnameseOcrGlitches(group.joinToString(" ") { it.text })
+            }
+            .filter { msg -> !isNoiseFinalMessage(msg) }
             .distinct()
-            .takeLast(8)
+            .takeLast(7)
     }
 
-    private fun shouldIgnoreChatNoise(text: String): Boolean {
+    private fun shouldMergeIntoSameMessage(
+        group: List<OcrLineBox>,
+        next: OcrLineBox,
+        capW: Int
+    ): Boolean {
+        val prev = group.last()
+        val first = group.first()
+        val avgH = maxOf(prev.box.height(), next.box.height()).coerceAtLeast(14)
+
+        val vGap = next.box.top - prev.box.bottom
+        // Dòng xuống hàng trong cùng 1 tin nhắn/bình luận có khoảng cách nhỏ hơn ~0.9x chiều cao chữ;
+        // giữa 2 bong bóng chat riêng hoặc 2 bình luận khác nhau thường lớn hơn >1.2x.
+        if (vGap < -(avgH / 2) || vGap > (avgH * 0.92f).roundToInt()) {
+            return false
+        }
+
+        val alignTol = maxOf((capW * 0.06f).roundToInt(), avgH * 2)
+        val sameLeft = abs(next.box.left - first.box.left) <= alignTol ||
+            abs(next.box.left - prev.box.left) <= alignTol
+        val sameRight = abs(next.box.right - first.box.right) <= alignTol ||
+            abs(next.box.right - prev.box.right) <= alignTol
+
+        // Kiểm tra thêm độ chồng ngang để không gộp nhầm 2 cột hoàn toàn khác nhau
+        val overlapW = min(prev.box.right, next.box.right) - maxOf(prev.box.left, next.box.left)
+        val minW = min(prev.box.width(), next.box.width()).coerceAtLeast(1)
+        val hasOverlap = overlapW >= (minW * 0.35f).roundToInt()
+
+        return (sameLeft || sameRight) && hasOverlap
+    }
+
+    /** Khử các lỗi đặc trưng của ML Kit OCR trên chữ Việt (như đúp dấu: vâất -> vất, đưược -> được). */
+    private fun fixVietnameseOcrGlitches(raw: String): String {
+        var s = raw.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+        for ((regex, repl) in VI_OCR_DOUBLE_VOWEL_FIXES) {
+            s = regex.replace(s, repl)
+        }
+        return s.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun isNoiseLine(text: String): Boolean {
         if (text.length < 2) return true
         if (!text.any { it.isLetter() }) return true
-        if (TIME_OR_DATE_REGEX.matches(text)) return true
 
         val lower = text.lowercase()
-        if (lower in ZALO_UI_NOISE) return true
-        if (lower.startsWith("đã xem") || lower.startsWith("da xem")) return true
-        if (lower.startsWith("đã nhận") || lower.startsWith("da nhan")) return true
-        if (lower.startsWith("hoạt động") || lower.startsWith("hoat dong")) return true
-        if (lower.startsWith("truy cập") || lower.startsWith("truy cap")) return true
-        if (lower.startsWith("nhập tin nhắn") || lower.startsWith("nhap tin nhan")) return true
-        if (lower.startsWith("subtap") || lower.startsWith("zalo song")) return true
+        // 1. Mốc thời gian / ngày tháng (10:20 Hôm nay, 09:17, Hôm qua 14:30, 29/12/2026...)
+        if (TIME_BANNER_REGEX.matches(text)) return true
+        if (DATE_BANNER_REGEX.matches(text)) return true
+        if (CONTAINS_TIME_WITH_DAY_REGEX.matches(lower)) return true
+
+        // 2. Dòng tên tác giả + thời gian bình luận Facebook / TikTok (Steve Lee · 7 giờ, Dipto Hossen · 53 phút...)
+        if (AUTHOR_RELATIVE_TIME_REGEX.matches(text)) return true
+        if (PURE_RELATIVE_TIME_REGEX.matches(lower)) return true
+
+        // 3. Các nút giao diện (Trả lời / Trả lài, Thích, Chia sẻ, Bình luận dưới tên...)
+        if (REPLY_OR_ACTION_REGEX.matches(lower)) return true
+        if (lower in UI_NOISE_EXACT) return true
+        if (UI_NOISE_PREFIXES.any { lower.startsWith(it) }) return true
+        if (STATS_LINE_REGEX.matches(lower)) return true
+
         return false
     }
 
-    private fun isClearlyEnglishBlock(text: String): Boolean {
-        if (VIETNAMESE_DIACRITIC_REGEX.containsMatchIn(text)) return false
-        val words = text.lowercase().split(Regex("[^a-z']+")).filter { it.length >= 2 }
-        if (words.size < 3) return false
-        val enHits = words.count { it in COMMON_ENGLISH_WORDS }
-        return enHits >= 2 && (enHits.toFloat() / words.size) >= 0.45f
+    private fun isNoiseFinalMessage(msg: String): Boolean {
+        if (msg.length < 3) return true
+        if (isNoiseLine(msg)) return true
+        val words = msg.split(Regex("\\s+")).filter { it.any { ch -> ch.isLetter() } }
+        if (words.isEmpty()) return true
+        // Bỏ qua các thẻ @tag tên riêng thuần túy trên Facebook (2-3 từ viết hoa đầu mỗi từ, không dấu Việt, không chứa động từ/từ nối)
+        if (!VIETNAMESE_DIACRITIC_REGEX.containsMatchIn(msg) && words.size in 2..3) {
+            val allCapitalized = words.all { it.firstOrNull()?.isUpperCase() == true }
+            val hasCommonEn = words.any { it.lowercase() in COMMON_ENGLISH_WORDS }
+            val hasCommonVi = words.any { it.lowercase() in UNACCENTED_VI_WORDS }
+            if (allCapitalized && !hasCommonEn && !hasCommonVi) {
+                return true
+            }
+        }
+        return false
     }
 
-    private fun putBoundedCache(map: LinkedHashMap<String, String>, key: String, value: String) {
-        if (map.size >= 150) {
+    /**
+     * Phân loại chuẩn chiều dịch:
+     * - Có dấu tiếng Việt -> Tiếng Việt (Việt -> Anh).
+     * - Không dấu nhưng có từ >= 2 từ thuần Việt không dấu (và nhiều hơn từ tiếng Anh) -> Tiếng Việt (Việt -> Anh).
+     * - Còn lại -> Tiếng Anh (Anh -> Việt).
+     */
+    private fun isVietnameseMessage(text: String): Boolean {
+        if (VIETNAMESE_DIACRITIC_REGEX.containsMatchIn(text)) return true
+        val words = text.lowercase()
+            .split(Regex("[^a-z']+"))
+            .filter { it.length >= 2 }
+        if (words.isEmpty()) return false
+        val viHits = words.count { it in UNACCENTED_VI_WORDS }
+        val enHits = words.count { it in COMMON_ENGLISH_WORDS }
+        return viHits >= 2 && viHits > enHits
+    }
+
+    private fun putBoundedCache(
+        map: LinkedHashMap<String, CachedTranslation>,
+        key: String,
+        value: CachedTranslation
+    ) {
+        if (map.size >= 160) {
             val firstKey = map.entries.firstOrNull()?.key
             if (firstKey != null) map.remove(firstKey)
         }
@@ -1240,7 +1361,7 @@ class AudioCaptureService : Service() {
             "Thu âm & phụ đề nổi SubTap",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Hiển thị trạng thái khi SubTap đang dịch Live hoặc dịch song ngữ Zalo"
+            description = "Hiển thị trạng thái khi SubTap đang dịch Live hoặc dịch màn hình 2 chiều"
         }
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(channel)
@@ -1271,7 +1392,7 @@ class AudioCaptureService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (mode == CaptureMode.ZALO_SCREEN) "SubTap Zalo Song Ngữ" else "SubTap Live"
+        val title = if (mode == CaptureMode.ZALO_SCREEN) "SubTap Song Ngữ 2 Chiều" else "SubTap Live"
         val toggleLabel = if (mode == CaptureMode.ZALO_SCREEN) "Ẩn/Hiện bảng" else "Ẩn/Hiện sub"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -1304,21 +1425,85 @@ class AudioCaptureService : Service() {
         private const val EXTRA_MODE = "extra_mode"
         private const val EXTRA_PAUSED = "extra_paused"
 
-        private val TIME_OR_DATE_REGEX = Regex(
-            "^\\d{1,2}[:/]\\d{2}(\\s*(am|pm|ch|sa))?(\\s+\\d{1,2}/\\d{1,2}(/\\d{2,4})?)?$",
+        private val VI_OCR_DOUBLE_VOWEL_FIXES: List<Pair<Regex, String>> = listOf(
+            Regex("[âÂ]([ấầẩẫậẤẦẨẪẬ])") to "$1",
+            Regex("([ấầẩẫậẤẦẨẪẬ])[âÂ]") to "$1",
+            Regex("[ăĂ]([ắằẳẵặẮẰẲẴẶ])") to "$1",
+            Regex("([ắằẳẵặẮẰẲẴẶ])[ăĂ]") to "$1",
+            Regex("[êÊ]([ếềểễệẾỀỂỄỆ])") to "$1",
+            Regex("([ếềểễệẾỀỂỄỆ])[êÊ]") to "$1",
+            Regex("[ôÔ]([ốồổỗộỐỒỔỖỘ])") to "$1",
+            Regex("([ốồổỗộỐỒỔỖỘ])[ôÔ]") to "$1",
+            Regex("[ơƠ]([ớờởỡợỚỜỞỠỢ])") to "$1",
+            Regex("([ớờởỡợỚỜỞỠỢ])[ơƠ]") to "$1",
+            Regex("[ưƯ]([ứừửữựỨỪỬỮỰ])") to "$1",
+            Regex("([ứừửữựỨỪỬỮỰ])[ưƯ]") to "$1",
+            Regex("[aA]([áàảãạÁÀẢÃẠ])") to "$1",
+            Regex("[eE]([éèẻẽẹÉÈẺẼẸ])") to "$1",
+            Regex("[oO]([óòỏõọÓÒỎÕỌ])") to "$1",
+            Regex("[uU]([úùủũụÚÙỦŨỤ])") to "$1",
+            Regex("[iI]([íìỉĩịÍÌỈĨỊ])") to "$1"
+        )
+
+        private val TIME_BANNER_REGEX = Regex(
+            "^\\d{1,2}[:.]\\d{2}(\\s*(am|pm|ch|sa))?(\\s*(,|\\-|•|·)?\\s*(hôm nay|hom nay|hôm qua|hom qua|today|yesterday|thứ\\s*\\d|thu\\s*\\d|chủ nhật|cn|\\d{1,2}/\\d{1,2}(/\\d{2,4})?))?$",
             RegexOption.IGNORE_CASE
         )
 
-        private val ZALO_UI_NOISE = setOf(
+        private val DATE_BANNER_REGEX = Regex(
+            "^(hôm nay|hom nay|hôm qua|hom qua|today|yesterday|thứ\\s*\\d|thu\\s*\\d|chủ nhật)\\s*(,|\\-|•|·)?\\s*(\\d{1,2}[:.]\\d{2}(\\s*(am|pm|ch|sa))?|\\d{1,2}/\\d{1,2}(/\\d{2,4})?)?$",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CONTAINS_TIME_WITH_DAY_REGEX = Regex(
+            "^(\\d{1,2}[:.]\\d{2}\\s+.*(hôm nay|hom nay|hôm qua|hom qua|today|yesterday|thứ|ngày|ngay)|.*(hôm nay|hom nay|hôm qua|hom qua)\\s+\\d{1,2}[:.]\\d{2})$"
+        )
+
+        private val AUTHOR_RELATIVE_TIME_REGEX = Regex(
+            "^.+([·•・\\-]|\\s)\\s*\\d+\\s*(giờ|gio|phút|phut|giây|giay|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|h|m|d|w|yr|s)\\s*$",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PURE_RELATIVE_TIME_REGEX = Regex(
+            "^(\\d+\\s*(giờ|gio|phút|phut|giây|giay|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|h|m|d|w)\\s*(trước|truoc|ago)?|vừa xong|vua xong|just now)$"
+        )
+
+        private val REPLY_OR_ACTION_REGEX = Regex(
+            "^(trả|tra)\\s+(lời|lài|loi|lai|lơi)(\\s+\\d+)?$|^(thích|thich|like|reply|share|chia sẻ|chia se|xem thêm|xem them|ẩn|an)(\\s+\\d+)?$"
+        )
+
+        private val STATS_LINE_REGEX = Regex(
+            "^\\d+[.,]?\\d*[km]?\\s*(lượt thích|luot thich|lượt chia sẻ|luot chia se|bình luận|binh luan|câu trả lời|cau tra loi|likes|comments|shares|replies)$"
+        )
+
+        private val UI_NOISE_EXACT = setOf(
             "hôm nay", "hom nay", "hôm qua", "hom qua", "tin nhắn", "tin nhan",
             "đã xem", "da xem", "đã gửi", "da gui", "đã nhận", "da nhan",
-            "nhập tin nhắn", "nhap tin nhan", "gửi", "gui", "trả lời", "tra loi",
-            "chuyển tiếp", "chuyen tiep", "bình luận", "binh luan"
+            "nhập tin nhắn", "nhap tin nhan", "gửi", "gui", "bình luận", "binh luan",
+            "tác giả", "tac gia", "chủ phòng", "chu phong", "trang chủ", "cửa hàng",
+            "hộp thư", "hồ sơ", "đang live", "nhấn để xem live"
+        )
+
+        private val UI_NOISE_PREFIXES = listOf(
+            "đã xem", "da xem", "đã nhận", "da nhan", "hoạt động", "hoat dong",
+            "truy cập", "truy cap", "nhập tin nhắn", "nhap tin nhan",
+            "bình luận dưới tên", "binh luan duoi ten", "viết bình luận", "viet binh luan",
+            "xem tất cả", "xem tat ca", "xem thêm", "xem them", "đăng lại cho",
+            "subtap", "song ngữ", "zalo song"
         )
 
         private val VIETNAMESE_DIACRITIC_REGEX = Regex(
             "[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ" +
                 "ĂÂĐÊÔƠƯÀÁẢÃẠẰẮẲẴẶẦẤẨẪẬÈÉẺẼẸỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌỒỐỔỖỘỜỚỞỠỢÙÚỦŨỤỪỨỬỮỰỲÝỶỸỴ]"
+        )
+
+        private val UNACCENTED_VI_WORDS = setOf(
+            "khong", "duoc", "nguoi", "nhung", "chao", "truoc", "giup", "chuyen",
+            "muon", "biet", "nhieu", "thuong", "ngay", "chua", "khac", "phai",
+            "thich", "binh", "luan", "nhan", "dang", "viet", "cung", "vay",
+            "roi", "nhe", "nha", "cam", "moi", "nhanh", "qua", "the", "anh",
+            "em", "chi", "minh", "ban", "cho", "cua", "voi", "nay", "cai",
+            "lam", "luon", "thoi", "sao", "dau", "quyen", "lich", "xem", "gui"
         )
 
         private val COMMON_ENGLISH_WORDS = setOf(
@@ -1329,7 +1514,9 @@ class AudioCaptureService : Service() {
             "come", "over", "think", "also", "back", "after", "work", "well",
             "even", "want", "because", "these", "give", "most", "really", "very",
             "hello", "thanks", "thank", "please", "sorry", "today", "tomorrow",
-            "are", "was", "were", "been", "not", "but", "can", "will", "how", "why"
+            "are", "was", "were", "been", "not", "but", "can", "will", "how",
+            "why", "where", "if", "its", "it's", "video", "close", "play", "to",
+            "of", "in", "on", "is", "be", "we", "he", "she", "it", "my", "our"
         )
 
         fun startLiveSub(context: Context, resultCode: Int, data: Intent, showOverlay: Boolean) {
