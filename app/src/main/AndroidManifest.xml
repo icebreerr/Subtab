@@ -30,6 +30,23 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.QuickTranslateActivity"
+            android:exported="true"
+            android:label="Dịch SubTap"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".engine.AudioCaptureService"
             android:exported="false"
@@ -42,19 +59,6 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Display periodic vocabulary flashcards on lock screen notification" />
-        </service>
-
-        <service
-            android:name=".overlay.ScreenTapTranslateService"
-            android:exported="true"
-            android:label="SubTap Chạm Dịch Màn Hình"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice.accessibilityservice"
-                android:resource="@xml/screen_translate_service" />
         </service>
     </application>
 
