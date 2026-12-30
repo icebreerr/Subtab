@@ -12,8 +12,8 @@ android {
         applicationId = "com.yourname.subtap"
         minSdk = 29
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.11.1"
+        versionCode = 13
+        versionName = "0.12.0"
 
         ndk {
             abiFilters.add("arm64-v8a")
