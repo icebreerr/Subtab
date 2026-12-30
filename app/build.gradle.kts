@@ -12,11 +12,28 @@ android {
         applicationId = "com.yourname.subtap"
         minSdk = 29
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.11.0"
+        versionCode = 12
+        versionName = "0.11.1"
 
         ndk {
             abiFilters.add("arm64-v8a")
+        }
+    }
+
+    val fixedKeystoreFile = rootProject.file("subtap-keystore.jks")
+    if (fixedKeystoreFile.exists()) {
+        signingConfigs {
+            create("fixedKey") {
+                storeFile = fixedKeystoreFile
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("KEY_ALIAS") ?: "subtap"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: ""
+            }
+        }
+        buildTypes {
+            getByName("debug") {
+                signingConfig = signingConfigs.getByName("fixedKey")
+            }
         }
     }
 
