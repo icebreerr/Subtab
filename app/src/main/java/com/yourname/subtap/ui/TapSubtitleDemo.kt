@@ -165,6 +165,7 @@ fun TapSubtitleDemoScreen() {
 
     val useAiSmooth by TranslationConfigHub.useAiSmooth.collectAsState()
     val savedApiKey by TranslationConfigHub.apiKey.collectAsState()
+    val showPrevViTranslation by TranslationConfigHub.showPrevViTranslation.collectAsState()
     val lastAiError by TranslationConfigHub.lastAiError.collectAsState()
 
     val simController = remember(scope, translator) {
@@ -254,7 +255,6 @@ fun TapSubtitleDemoScreen() {
         }
     }
 
-    // Luôn yêu cầu chế độ Toàn màn hình trên Android 14+ để chuyển đổi tự do giữa mọi ứng dụng
     val startProjectionPrompt: () -> Unit = {
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -429,7 +429,7 @@ fun TapSubtitleDemoScreen() {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "SubTap v0.9",
+                text = "SubTap v0.11",
                 color = Color(0xFFFFE066),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold
@@ -493,13 +493,17 @@ fun TapSubtitleDemoScreen() {
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Thẻ 3: Quyền cửa sổ phụ đề nổi (Overlay)
+            // Thẻ 3: Quyền cửa sổ nổi (Overlay) & Cài đặt hiển thị phụ đề Live
             OverlayPermissionCard(
                 hasPermission = hasOverlayPermission,
                 autoOpenOverlay = autoOpenOverlay,
+                showPrevViTranslation = showPrevViTranslation,
                 isCapturing = captureState.isCapturing && captureState.activeMode == CaptureMode.LIVE_SUB,
                 isOverlayVisible = captureState.isOverlayVisible,
                 onAutoOpenChanged = { autoOpenOverlay = it },
+                onShowPrevViChanged = { show ->
+                    TranslationConfigHub.setShowPrevViTranslation(context, show)
+                },
                 onGrantClick = openOverlaySettings,
                 onToggleOverlayNow = { AudioCaptureService.toggleOverlay(context) }
             )
@@ -594,7 +598,7 @@ fun TapSubtitleDemoScreen() {
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
                     )
-                    if (prev.vietnamese.isNotBlank()) {
+                    if (showPrevViTranslation && prev.vietnamese.isNotBlank()) {
                         Text(
                             text = prev.vietnamese,
                             color = Color(0xFF606A7A),
@@ -868,7 +872,6 @@ private fun ScreenBilingualCard(
             )
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Tùy chọn Dịch mượt bằng AI (Gemini API miễn phí)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1352,9 +1355,11 @@ private fun VocabAndFlashcardCard(
 private fun OverlayPermissionCard(
     hasPermission: Boolean,
     autoOpenOverlay: Boolean,
+    showPrevViTranslation: Boolean,
     isCapturing: Boolean,
     isOverlayVisible: Boolean,
     onAutoOpenChanged: (Boolean) -> Unit,
+    onShowPrevViChanged: (Boolean) -> Unit,
     onGrantClick: () -> Unit,
     onToggleOverlayNow: () -> Unit
 ) {
@@ -1371,7 +1376,7 @@ private fun OverlayPermissionCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Quyền cửa sổ nổi (Overlay)",
+                    text = "Cửa sổ nổi & Cài đặt Live",
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
@@ -1423,8 +1428,38 @@ private fun OverlayPermissionCard(
                     )
                 }
 
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Hiện bản dịch tiếng Việt câu trước",
+                            color = Color(0xFFD5DCE6),
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "Hiển thị thêm nghĩa tiếng Việt của câu hoàn thiện phía trước trên khung Live",
+                            color = Color(0xFF8C97AA),
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = showPrevViTranslation,
+                        onCheckedChange = onShowPrevViChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF10131A),
+                            checkedTrackColor = Color(0xFF7BE0A8)
+                        )
+                    )
+                }
+
                 if (isCapturing) {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
                     OutlinedButton(onClick = onToggleOverlayNow) {
                         Text(
                             text = if (isOverlayVisible) "Ẩn cửa sổ nổi tạm thời" else "Hiện lại cửa sổ nổi",
@@ -1746,7 +1781,7 @@ private fun AudioCaptureTestCard(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Tự động mở ở chế độ Toàn màn hình → chuyển qua YouTube / TikTok Live bất kỳ lúc nào.",
+                    text = "Khung Live mặc định cao 2/5 màn hình, ghim cố định vị trí chữ mới và kéo ⤡ chỉnh cỡ tự do.",
                     color = Color(0xFF7D8798),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center
