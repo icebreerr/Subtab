@@ -12,8 +12,8 @@ android {
         applicationId = "com.yourname.subtap"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.9.0"
+        versionCode = 10
+        versionName = "0.10.0"
 
         ndk {
             abiFilters.add("arm64-v8a")
@@ -50,3 +50,5 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
 }
+
+
