@@ -41,10 +41,11 @@ private data class WordSpanRange(
 )
 
 /**
- * Cửa sổ phụ đề nổi dịch Live:
- * - Tự do kéo chỉnh kích thước rộng & cao bằng góc ⤡ (chạm đúp ⤡ để đặt lại mặc định).
- * - Khóa chiều cao khung theo cỡ đã chọn (có cuộn bên trong) để chữ không nhảy loạn khi câu ngắn/dài.
- * - Tự do kéo di chuyển trái/phải/lên/xuống bằng thanh tiêu đề và lưu cấu hình tự động.
+ * Cửa sổ phụ đề nổi dịch Live (v0.11):
+ * - Chiều cao mặc định cố định 2/5 (40%) màn hình, vẫn kéo góc ⤡ đổi cỡ tự do (đúp để về 2/5).
+ * - Chia cố định 2 tầng độc lập (Câu trước 42% / Câu đang Live 58%) + căn lề trái-trên
+ *   để vị trí xuất hiện từ mới được ghim cố định, không co giãn nhảy dòng gây mỏi mắt.
+ * - Hỗ trợ hiện/ẩn bản dịch tiếng Việt của câu hoàn thiện phía trước theo công tắc cài đặt.
  */
 class OverlaySubtitleController(
     context: Context,
@@ -63,23 +64,28 @@ class OverlaySubtitleController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
 
-    private var fontSizeSp: Float = prefs.getFloat(KEY_FONT_SIZE, 17f).coerceIn(13f, 23f)
+    private var fontSizeSp: Float = prefs.getFloat(KEY_FONT_SIZE, 16.5f).coerceIn(13f, 23f)
     private var opacityLevel: Int = prefs.getInt(KEY_OPACITY_LEVEL, 0).coerceIn(0, 2)
     private var savedPosX: Int = prefs.getInt(KEY_POS_X, -1)
     private var savedPosY: Int = prefs.getInt(KEY_POS_Y, -1)
     private var savedWidthPx: Int = prefs.getInt(KEY_WIDTH_PX, -1)
-    private var savedHeightPx: Int = prefs.getInt(KEY_HEIGHT_PX, -1)
+    private var savedHeightPx: Int = prefs.getInt(KEY_HEIGHT_PX_V2, -1)
 
     private var currentWidthPx: Int = 0
     private var currentCardHeightPx: Int = 0
+    private var showPreviousVietnamese: Boolean = true
 
     private var isShowing = false
     private var isCollapsed = false
     private var currentState = LiveSubtitleState()
+
     private var renderedPrevEnglish = ""
+    private var renderedPrevVietnamese = ""
     private var renderedStable = ""
     private var renderedTail = ""
-    private var wordSpans: List<WordSpanRange> = emptyList()
+
+    private var prevWordSpans: List<WordSpanRange> = emptyList()
+    private var liveWordSpans: List<WordSpanRange> = emptyList()
     private var selectedToken: WordSpanRange? = null
     private var activeLookupSeq = 0L
 
@@ -92,7 +98,9 @@ class OverlaySubtitleController(
     private var params: WindowManager.LayoutParams? = null
     private lateinit var rootContainer: LinearLayout
     private lateinit var subtitleCard: LinearLayout
-    private lateinit var subtitleScrollView: ScrollView
+    private lateinit var prevScrollView: ScrollView
+    private lateinit var liveEnglishScrollView: ScrollView
+    private lateinit var liveViScrollView: ScrollView
     private lateinit var wordCard: LinearLayout
     private lateinit var miniPill: TextView
 
@@ -101,8 +109,11 @@ class OverlaySubtitleController(
     private lateinit var opacityBtn: TextView
     private lateinit var pauseBtn: TextView
     private lateinit var frozenHintView: TextView
-    private lateinit var englishTextView: TextView
-    private lateinit var vietnameseTextView: TextView
+
+    private lateinit var prevEnglishTextView: TextView
+    private lateinit var prevVietnameseTextView: TextView
+    private lateinit var liveEnglishTextView: TextView
+    private lateinit var liveVietnameseTextView: TextView
     private lateinit var resizeHintView: TextView
     private lateinit var resizeHandleView: TextView
 
@@ -120,6 +131,16 @@ class OverlaySubtitleController(
     val isVisible: Boolean
         get() = isShowing
 
+    fun setShowPreviousVietnamese(show: Boolean) {
+        runOnMain {
+            showPreviousVietnamese = show
+            prevVietnameseTextView.visibility = if (show) View.VISIBLE else View.GONE
+            if (isShowing) {
+                renderPreviousVietnamese()
+            }
+        }
+    }
+
     fun show() {
         runOnMain {
             if (!Settings.canDrawOverlays(appContext)) return@runOnMain
@@ -134,7 +155,7 @@ class OverlaySubtitleController(
             currentCardHeightPx = resolveHeight(screenH)
 
             val defaultX = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
-            val defaultY = (screenH * 0.56f).roundToInt()
+            val defaultY = safeTopY() + dp(6)
             val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
             val maxY = (screenH - currentCardHeightPx - dp(12)).coerceAtLeast(safeTopY())
 
@@ -157,6 +178,7 @@ class OverlaySubtitleController(
             params = lp
             applyCardDimensions()
             applyBackgroundAndTypography()
+            prevVietnameseTextView.visibility = if (showPreviousVietnamese) View.VISIBLE else View.GONE
             wordCard.visibility = View.GONE
             subtitleCard.visibility = View.VISIBLE
             miniPill.visibility = View.GONE
@@ -221,11 +243,23 @@ class OverlaySubtitleController(
                 else -> ""
             }
 
+            // Khi thẻ dịch từ đang mở thì không vẽ đè 2 vùng tiếng Anh để giữ nguyên từ đang chạm
             if (selectedToken == null) {
+                val prevChanged = renderedPrevEnglish != state.previousLine?.english.orEmpty() ||
+                    renderedPrevVietnamese != state.previousLine?.vietnamese.orEmpty()
+
                 renderedPrevEnglish = state.previousLine?.english.orEmpty()
+                renderedPrevVietnamese = state.previousLine?.vietnamese.orEmpty()
                 renderedStable = state.stableEnglish
                 renderedTail = state.liveTailEnglish
-                renderEnglishSpans()
+
+                renderPreviousEnglishSpans()
+                renderPreviousVietnamese()
+                renderLiveEnglishSpans()
+
+                if (prevChanged) {
+                    prevScrollView.post { prevScrollView.scrollTo(0, 0) }
+                }
             }
 
             val viText = when {
@@ -233,17 +267,18 @@ class OverlaySubtitleController(
                 state.fullEnglishText.isBlank() -> "Mở video hoặc livestream tiếng Anh để bắt đầu dịch..."
                 else -> "Đang dịch..."
             }
-            vietnameseTextView.text = viText
-            vietnameseTextView.setTextColor(
+            liveVietnameseTextView.text = viText
+            liveVietnameseTextView.setTextColor(
                 when {
-                    state.vietnameseDraft.isBlank() -> Color.parseColor("#9AA4B2")
-                    !state.isTranslationFinal -> Color.parseColor("#BCC7D9")
-                    else -> Color.parseColor("#EEF2F7")
+                    state.vietnameseDraft.isBlank() -> Color.parseColor("#8A96AA")
+                    !state.isTranslationFinal -> Color.parseColor("#C2CEE0")
+                    else -> Color.parseColor("#F1F5FA")
                 }
             )
 
             if (!isFrozen) {
-                subtitleScrollView.post { subtitleScrollView.fullScroll(View.FOCUS_DOWN) }
+                liveEnglishScrollView.post { liveEnglishScrollView.fullScroll(View.FOCUS_DOWN) }
+                liveViScrollView.post { liveViScrollView.fullScroll(View.FOCUS_DOWN) }
             }
         }
     }
@@ -376,14 +411,13 @@ class OverlaySubtitleController(
         wordCard.addView(wordMeaningView)
         wordCard.addView(wordActionRow)
 
-        // --- Hộp phụ đề chính (có kích thước cố định tùy chỉnh & cuộn bên trong) ---
+        // --- Hộp phụ đề chính: chiều cao cố định 2/5 màn hình, chia 2 tầng chống nhảy chữ ---
         subtitleCard = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(10), dp(6), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(210)
+                dp(300)
             )
         }
 
@@ -411,7 +445,7 @@ class OverlaySubtitleController(
         }
 
         statusLabelView = TextView(appContext).apply {
-            text = " SubTap"
+            text = " SubTap Live"
             setTextColor(Color.parseColor("#DCE3EE"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
@@ -424,13 +458,13 @@ class OverlaySubtitleController(
         attachFreeDrag(dragHandleArea)
 
         val fontDownBtn = makeHeaderButton("A-") {
-            fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(13f)
+            fontSizeSp = (fontSizeSp - 1.5f).coerceAtLeast(13f)
             prefs.edit().putFloat(KEY_FONT_SIZE, fontSizeSp).apply()
             applyBackgroundAndTypography()
         }
 
         val fontUpBtn = makeHeaderButton("A+") {
-            fontSizeSp = (fontSizeSp + 2f).coerceAtMost(23f)
+            fontSizeSp = (fontSizeSp + 1.5f).coerceAtMost(23f)
             prefs.edit().putFloat(KEY_FONT_SIZE, fontSizeSp).apply()
             applyBackgroundAndTypography()
         }
@@ -472,58 +506,180 @@ class OverlaySubtitleController(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
                 bottomMargin = dp(4)
             }
         }
 
-        englishTextView = TextView(appContext).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            setTextColor(Color.WHITE)
-            setLineSpacing(dpF(2f), 1.06f)
-            setPadding(dp(4), dp(2), dp(4), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        attachEnglishWordTap(englishTextView)
-
-        vietnameseTextView = TextView(appContext).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            setTextColor(Color.parseColor("#EEF2F7"))
-            setLineSpacing(dpF(1f), 1.05f)
-            setPadding(dp(4), dp(2), dp(4), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val contentColumn = LinearLayout(appContext).apply {
+        // ===== TẦNG 1 (CỐ ĐỊNH 42%): CÂU HOÀN THIỆN PHÍA TRƯỚC (ANH + VIỆT) =====
+        val prevSection = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            background = roundedBox(Color.argb(65, 255, 255, 255), 8f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                0.42f
+            )
+        }
+
+        val prevBadge = TextView(appContext).apply {
+            text = "CÂU VỪA XONG"
+            setTextColor(Color.parseColor("#7D8CA3"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
-            addView(englishTextView)
-            addView(vietnameseTextView)
         }
 
-        subtitleScrollView = ScrollView(appContext).apply {
+        prevEnglishTextView = TextView(appContext).apply {
+            gravity = Gravity.START or Gravity.TOP
+            setTextColor(Color.parseColor("#B6C2D6"))
+            setLineSpacing(dpF(1.5f), 1.05f)
+            setPadding(0, dp(2), 0, dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        attachEnglishWordTap(prevEnglishTextView, isFromPreviousLine = true)
+
+        prevVietnameseTextView = TextView(appContext).apply {
+            gravity = Gravity.START or Gravity.TOP
+            setTextColor(Color.parseColor("#8D9EB8"))
+            setLineSpacing(dpF(1f), 1.04f)
+            setPadding(0, dp(1), 0, dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val prevContentCol = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(prevEnglishTextView)
+            addView(prevVietnameseTextView)
+        }
+
+        prevScrollView = ScrollView(appContext).apply {
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
-            addView(contentColumn)
+            addView(prevContentCol)
         }
+
+        prevSection.addView(prevBadge)
+        prevSection.addView(prevScrollView)
+
+        // Đường phân cách cố định vị trí giữa tầng câu trước và tầng live
+        val sectionDivider = View(appContext).apply {
+            setBackgroundColor(Color.parseColor("#334157"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(5)
+                bottomMargin = dp(5)
+            }
+        }
+
+        // ===== TẦNG 2 (CỐ ĐỊNH 58%): VÙNG ĐANG LIVE (GHIM CỐ ĐỊNH VỊ TRÍ TỪ MỚI) =====
+        val liveSection = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                0.58f
+            )
+        }
+
+        val liveBadge = TextView(appContext).apply {
+            text = "● ĐANG LIVE"
+            setTextColor(Color.parseColor("#9EC5FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        liveEnglishTextView = TextView(appContext).apply {
+            gravity = Gravity.START or Gravity.TOP
+            setTextColor(Color.WHITE)
+            setLineSpacing(dpF(2f), 1.06f)
+            setPadding(0, dp(2), 0, dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        attachEnglishWordTap(liveEnglishTextView, isFromPreviousLine = false)
+
+        // Khóa cố định khung trên trong tầng Live cho chữ tiếng Anh mới chảy ra
+        liveEnglishScrollView = ScrollView(appContext).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                0.54f
+            )
+            addView(liveEnglishTextView)
+        }
+
+        val liveSubDivider = View(appContext).apply {
+            setBackgroundColor(Color.parseColor("#253042"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(3)
+                bottomMargin = dp(3)
+            }
+        }
+
+        liveVietnameseTextView = TextView(appContext).apply {
+            gravity = Gravity.START or Gravity.TOP
+            setTextColor(Color.parseColor("#F1F5FA"))
+            setLineSpacing(dpF(1.5f), 1.05f)
+            setPadding(0, dp(1), 0, dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Khóa cố định khung dưới trong tầng Live cho bản dịch tiếng Việt đang cuốn chiếu
+        liveViScrollView = ScrollView(appContext).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                0.46f
+            )
+            addView(liveVietnameseTextView)
+        }
+
+        liveSection.addView(liveBadge)
+        liveSection.addView(liveEnglishScrollView)
+        liveSection.addView(liveSubDivider)
+        liveSection.addView(liveViScrollView)
 
         // Thanh chân cửa sổ chứa tay cầm kéo chỉnh kích thước ⤡
         val footerRow = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(3), 0, 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -531,7 +687,7 @@ class OverlaySubtitleController(
         }
 
         resizeHintView = TextView(appContext).apply {
-            text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+            text = "Cố định 2/5 • kéo ⤡ đổi cỡ • đúp đặt lại"
             setTextColor(Color.parseColor("#7D8A9E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             maxLines = 1
@@ -561,7 +717,9 @@ class OverlaySubtitleController(
 
         subtitleCard.addView(headerRow)
         subtitleCard.addView(frozenHintView)
-        subtitleCard.addView(subtitleScrollView)
+        subtitleCard.addView(prevSection)
+        subtitleCard.addView(sectionDivider)
+        subtitleCard.addView(liveSection)
         subtitleCard.addView(footerRow)
 
         // --- Viên thuốc thu gọn ---
@@ -598,22 +756,23 @@ class OverlaySubtitleController(
     private fun resolveWidth(screenW: Int): Int {
         val minW = minWidthPx()
         val maxW = maxWidthPx(screenW)
-        val defaultW = (screenW - dp(20)).coerceIn(minW, maxW)
+        val defaultW = (screenW - dp(16)).coerceIn(minW, maxW)
         return if (savedWidthPx > 0) savedWidthPx.coerceIn(minW, maxW) else defaultW
     }
 
+    /** Chiều cao mặc định đúng 2/5 (40%) chiều cao màn hình. */
     private fun resolveHeight(screenH: Int): Int {
         val minH = minHeightPx()
         val maxH = maxHeightPx(screenH)
-        val defaultH = (screenH * 0.28f).roundToInt().coerceIn(minH, maxH)
+        val defaultH = (screenH * 0.40f).roundToInt().coerceIn(minH, maxH)
         return if (savedHeightPx > 0) savedHeightPx.coerceIn(minH, maxH) else defaultH
     }
 
     private fun minWidthPx(): Int = dp(245)
     private fun maxWidthPx(screenW: Int): Int = (screenW - dp(8)).coerceAtLeast(minWidthPx())
-    private fun minHeightPx(): Int = dp(130)
+    private fun minHeightPx(): Int = dp(185)
     private fun maxHeightPx(screenH: Int): Int =
-        (screenH * 0.76f).roundToInt().coerceAtLeast(minHeightPx())
+        (screenH * 0.78f).roundToInt().coerceAtLeast(minHeightPx())
 
     private fun updateSaveButtonVisual(isSaved: Boolean, canSave: Boolean) {
         when {
@@ -686,21 +845,27 @@ class OverlaySubtitleController(
             strokeColor = Color.parseColor("#4A556E")
         )
 
-        englishTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
-        vietnameseTextView.setTextSize(
+        prevEnglishTextView.setTextSize(
             TypedValue.COMPLEX_UNIT_SP,
-            (fontSizeSp - 2.5f).coerceAtLeast(11.5f)
+            (fontSizeSp - 2f).coerceAtLeast(11.5f)
+        )
+        prevVietnameseTextView.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            (fontSizeSp - 3f).coerceAtLeast(11f)
+        )
+        liveEnglishTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+        liveVietnameseTextView.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            (fontSizeSp - 2f).coerceAtLeast(11.5f)
         )
     }
 
-    private fun renderEnglishSpans() {
+    private fun renderPreviousEnglishSpans() {
         val prevTokens = SharedWordDictionary.tokenizeSentence(renderedPrevEnglish)
-        val stableTokens = SharedWordDictionary.tokenizeSentence(renderedStable)
-        val tailTokens = SharedWordDictionary.tokenizeSentence(renderedTail)
-        if (prevTokens.isEmpty() && stableTokens.isEmpty() && tailTokens.isEmpty()) {
-            wordSpans = emptyList()
-            englishTextView.text = "Đang lắng nghe giọng nói tiếng Anh..."
-            englishTextView.setTextColor(Color.parseColor("#AAB4C4"))
+        if (prevTokens.isEmpty()) {
+            prevWordSpans = emptyList()
+            prevEnglishTextView.text = "Câu vừa nghe xong sẽ lưu tại đây..."
+            prevEnglishTextView.setTextColor(Color.parseColor("#657287"))
             return
         }
 
@@ -708,30 +873,85 @@ class OverlaySubtitleController(
         val spans = mutableListOf<WordSpanRange>()
         val selected = selectedToken
 
-        fun appendTokens(
-            tokens: List<com.yourname.subtap.data.WordToken>,
-            defaultColor: Int,
-            fromPreviousLine: Boolean
-        ) {
+        for (token in prevTokens) {
+            if (builder.isNotEmpty()) builder.append(' ')
+            val start = builder.length
+            builder.append(token.display)
+            val end = builder.length
+            val isSelected = selected != null &&
+                selected.isFromPreviousLine &&
+                selected.start == start &&
+                selected.end == end &&
+                selected.lookupKey == token.lookupKey
+
+            val fgColor = if (isSelected) Color.parseColor("#FFE066") else Color.parseColor("#C2CEE0")
+            builder.setSpan(ForegroundColorSpan(fgColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (isSelected) {
+                builder.setSpan(
+                    BackgroundColorSpan(Color.parseColor("#55FFE066")),
+                    start,
+                    end,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            spans.add(
+                WordSpanRange(
+                    start = start,
+                    end = end,
+                    display = token.display,
+                    lookupKey = token.lookupKey,
+                    isFromPreviousLine = true
+                )
+            )
+        }
+
+        prevWordSpans = spans
+        prevEnglishTextView.text = builder
+    }
+
+    private fun renderPreviousVietnamese() {
+        prevVietnameseTextView.visibility = if (showPreviousVietnamese) View.VISIBLE else View.GONE
+        if (!showPreviousVietnamese) return
+
+        prevVietnameseTextView.text = when {
+            renderedPrevVietnamese.isNotBlank() -> renderedPrevVietnamese
+            renderedPrevEnglish.isNotBlank() -> "Đang hoàn thiện bản dịch câu trước..."
+            else -> ""
+        }
+        prevVietnameseTextView.setTextColor(
+            if (renderedPrevVietnamese.isNotBlank()) Color.parseColor("#9CB0CC")
+            else Color.parseColor("#6E7C91")
+        )
+    }
+
+    private fun renderLiveEnglishSpans() {
+        val stableTokens = SharedWordDictionary.tokenizeSentence(renderedStable)
+        val tailTokens = SharedWordDictionary.tokenizeSentence(renderedTail)
+        if (stableTokens.isEmpty() && tailTokens.isEmpty()) {
+            liveWordSpans = emptyList()
+            liveEnglishTextView.text = "Đang lắng nghe giọng nói tiếng Anh..."
+            liveEnglishTextView.setTextColor(Color.parseColor("#8A96AA"))
+            return
+        }
+
+        val builder = SpannableStringBuilder()
+        val spans = mutableListOf<WordSpanRange>()
+        val selected = selectedToken
+
+        fun appendTokens(tokens: List<com.yourname.subtap.data.WordToken>, defaultColor: Int) {
             for (token in tokens) {
-                if (builder.isNotEmpty() && builder[builder.length - 1] != '\n') {
-                    builder.append(' ')
-                }
+                if (builder.isNotEmpty()) builder.append(' ')
                 val start = builder.length
                 builder.append(token.display)
                 val end = builder.length
                 val isSelected = selected != null &&
+                    !selected.isFromPreviousLine &&
                     selected.start == start &&
                     selected.end == end &&
                     selected.lookupKey == token.lookupKey
 
                 val fgColor = if (isSelected) Color.parseColor("#FFE066") else defaultColor
-                builder.setSpan(
-                    ForegroundColorSpan(fgColor),
-                    start,
-                    end,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
+                builder.setSpan(ForegroundColorSpan(fgColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 if (isSelected) {
                     builder.setSpan(
                         BackgroundColorSpan(Color.parseColor("#55FFE066")),
@@ -746,42 +966,24 @@ class OverlaySubtitleController(
                         end = end,
                         display = token.display,
                         lookupKey = token.lookupKey,
-                        isFromPreviousLine = fromPreviousLine
+                        isFromPreviousLine = false
                     )
                 )
             }
         }
 
-        if (prevTokens.isNotEmpty()) {
-            appendTokens(
-                tokens = prevTokens,
-                defaultColor = Color.parseColor("#A7B4C8"),
-                fromPreviousLine = true
-            )
-            if (stableTokens.isNotEmpty() || tailTokens.isNotEmpty()) {
-                builder.append('\n')
-            }
-        }
+        appendTokens(stableTokens, defaultColor = Color.WHITE)
+        appendTokens(tailTokens, defaultColor = Color.parseColor("#9EC5FE"))
 
-        appendTokens(
-            tokens = stableTokens,
-            defaultColor = Color.WHITE,
-            fromPreviousLine = false
-        )
-        appendTokens(
-            tokens = tailTokens,
-            defaultColor = Color.parseColor("#9EC5FE"),
-            fromPreviousLine = false
-        )
-
-        wordSpans = spans
-        englishTextView.text = builder
+        liveWordSpans = spans
+        liveEnglishTextView.text = builder
     }
 
     private fun handleWordTapped(range: WordSpanRange) {
         if (range.lookupKey.isBlank()) return
         val current = selectedToken
         if (current != null &&
+            current.isFromPreviousLine == range.isFromPreviousLine &&
             current.start == range.start &&
             current.end == range.end &&
             current.lookupKey == range.lookupKey
@@ -795,14 +997,16 @@ class OverlaySubtitleController(
         if (!wasOpen) {
             onLookupStart()
         }
-        renderEnglishSpans()
+        renderPreviousEnglishSpans()
+        renderLiveEnglishSpans()
         positionAndShowWordCard(range)
     }
 
     private fun positionAndShowWordCard(range: WordSpanRange) {
         val lp = params ?: return
         val (_, screenH) = screenSize()
-        val placeAbove = lp.y >= (screenH * 0.35f)
+        val spaceBelow = screenH - (lp.y + currentCardHeightPx)
+        val placeAbove = spaceBelow < dp(155) && lp.y > spaceBelow
 
         if (wordCard.parent != null) {
             rootContainer.removeView(wordCard)
@@ -874,7 +1078,8 @@ class OverlaySubtitleController(
         val hadSelection = selectedToken != null
         selectedToken = null
         wordCard.visibility = View.GONE
-        renderEnglishSpans()
+        renderPreviousEnglishSpans()
+        renderLiveEnglishSpans()
         if (notifyEnd && hadSelection) {
             onLookupEnd()
         }
@@ -970,7 +1175,7 @@ class OverlaySubtitleController(
         }
     }
 
-    /** Kéo góc ⤡ để chỉnh tự do chiều rộng & chiều cao; chạm đúp để đặt lại kích thước mặc định. */
+    /** Kéo góc ⤡ để chỉnh tự do chiều rộng & chiều cao; chạm đúp để quay về đúng 2/5 màn hình. */
     @SuppressLint("ClickableViewAccessibility")
     private fun attachCornerResize(view: View) {
         var downRawX = 0f
@@ -1018,7 +1223,7 @@ class OverlaySubtitleController(
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    resizeHintView.text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+                    resizeHintView.text = "Cố định 2/5 • kéo ⤡ đổi cỡ • đúp đặt lại"
                     if (moved) {
                         savedWidthPx = currentWidthPx
                         savedHeightPx = currentCardHeightPx
@@ -1026,7 +1231,7 @@ class OverlaySubtitleController(
                         savedPosY = lp.y
                         prefs.edit()
                             .putInt(KEY_WIDTH_PX, savedWidthPx)
-                            .putInt(KEY_HEIGHT_PX, savedHeightPx)
+                            .putInt(KEY_HEIGHT_PX_V2, savedHeightPx)
                             .putInt(KEY_POS_X, savedPosX)
                             .putInt(KEY_POS_Y, savedPosY)
                             .apply()
@@ -1039,7 +1244,7 @@ class OverlaySubtitleController(
                             savedPosX = -1
                             prefs.edit()
                                 .remove(KEY_WIDTH_PX)
-                                .remove(KEY_HEIGHT_PX)
+                                .remove(KEY_HEIGHT_PX_V2)
                                 .remove(KEY_POS_X)
                                 .apply()
                             currentWidthPx = resolveWidth(screenW)
@@ -1049,7 +1254,11 @@ class OverlaySubtitleController(
                             applyCardDimensions()
                             safeUpdateLayout()
                             rootContainer.post { clampOverlayBounds() }
-                            Toast.makeText(appContext, "Đã đặt lại kích thước mặc định", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                appContext,
+                                "Đã đặt lại chiều cao mặc định 2/5 màn hình",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         } else {
                             lastTapTimeMs = now
                         }
@@ -1057,7 +1266,7 @@ class OverlaySubtitleController(
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    resizeHintView.text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+                    resizeHintView.text = "Cố định 2/5 • kéo ⤡ đổi cỡ • đúp đặt lại"
                     false
                 }
                 else -> false
@@ -1101,9 +1310,8 @@ class OverlaySubtitleController(
         }
     }
 
-    /** Cho phép chạm từ để tra nghĩa mà vẫn để ScrollView cuộn mượt khi kéo dọc. */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachEnglishWordTap(tv: TextView) {
+    private fun attachEnglishWordTap(tv: TextView, isFromPreviousLine: Boolean) {
         var downRawX = 0f
         var downRawY = 0f
         var moved = false
@@ -1125,7 +1333,8 @@ class OverlaySubtitleController(
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        val tapped = findTappedWord(tv, event.x, event.y)
+                        val spans = if (isFromPreviousLine) prevWordSpans else liveWordSpans
+                        val tapped = findTappedWord(tv, spans, event.x, event.y)
                         if (tapped != null) {
                             handleWordTapped(tapped)
                         }
@@ -1138,7 +1347,12 @@ class OverlaySubtitleController(
         }
     }
 
-    private fun findTappedWord(tv: TextView, rawX: Float, rawY: Float): WordSpanRange? {
+    private fun findTappedWord(
+        tv: TextView,
+        spans: List<WordSpanRange>,
+        rawX: Float,
+        rawY: Float
+    ): WordSpanRange? {
         val layout = tv.layout ?: return null
         val x = (rawX - tv.totalPaddingLeft + tv.scrollX)
         val y = (rawY - tv.totalPaddingTop + tv.scrollY).toInt()
@@ -1148,8 +1362,8 @@ class OverlaySubtitleController(
         val right = layout.getLineRight(line)
         if (x < left - dpF(6f) || x > right + dpF(6f)) return null
         val offset = layout.getOffsetForHorizontal(line, x.coerceIn(left, right))
-        return wordSpans.firstOrNull { offset in it.start until it.end }
-            ?: wordSpans.firstOrNull { offset == it.end }
+        return spans.firstOrNull { offset in it.start until it.end }
+            ?: spans.firstOrNull { offset == it.end }
     }
 
     private fun clampOverlayBounds() {
@@ -1230,6 +1444,6 @@ class OverlaySubtitleController(
         private const val KEY_POS_X = "pos_x"
         private const val KEY_POS_Y = "pos_y"
         private const val KEY_WIDTH_PX = "width_px"
-        private const val KEY_HEIGHT_PX = "height_px"
+        private const val KEY_HEIGHT_PX_V2 = "height_px_v2"
     }
 }
