@@ -2,17 +2,16 @@ name: Build SubTap APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main ]
   workflow_dispatch:
 
 concurrency:
-  group: build-apk-${{ github.ref }}
+  group: build-subtap-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -20,30 +19,41 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Ensure Android SDK licenses
-        run: |
-          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          fi
+          java-version: '17'
+          distribution: 'temurin'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.7"
+          gradle-version: '8.9'
+
+      - name: Decode Fixed Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > subtap-keystore.jks
+            echo "Đã nạp khóa ký cố định subtap-keystore.jks"
+          else
+            echo "Chưa có Secret KEYSTORE_BASE64 — đang dùng khóa debug tạm."
+          fi
 
       - name: Build Debug APK
+        env:
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleDebug --no-daemon
 
-      - name: Copy APK with custom name
+      - name: Clean up keystore
+        if: always()
+        run: rm -f subtap-keystore.jks
+
+      - name: Prepare APK
         run: cp app/build/outputs/apk/debug/app-debug.apk SubTap.apk
 
-      - name: Upload SubTap APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: SubTap-APK
           path: SubTap.apk
-          retention-days: 14
