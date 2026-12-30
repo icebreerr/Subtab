@@ -41,11 +41,10 @@ private data class WordSpanRange(
 )
 
 /**
- * Cửa sổ phụ đề nổi dịch Live (v0.11):
- * - Chiều cao mặc định cố định 2/5 (40%) màn hình, vẫn kéo góc ⤡ đổi cỡ tự do (đúp để về 2/5).
- * - Chia cố định 2 tầng độc lập (Câu trước 42% / Câu đang Live 58%) + căn lề trái-trên
- *   để vị trí xuất hiện từ mới được ghim cố định, không co giãn nhảy dòng gây mỏi mắt.
- * - Hỗ trợ hiện/ẩn bản dịch tiếng Việt của câu hoàn thiện phía trước theo công tắc cài đặt.
+ * Cửa sổ phụ đề nổi dịch Live (v0.12):
+ * - Chạm ra ngoài phạm vi thẻ nghĩa popup (trên video bên dưới hoặc vùng trống khung phụ đề) tự đóng ngay.
+ * - Khi đang đóng băng câu để tra từ (hoặc tạm dừng), hiện thêm thanh Live thời gian thực ngay trên cùng
+ *   tiếp tục chạy liên tục câu tiếng Anh + tiếng Việt đang diễn ra.
  */
 class OverlaySubtitleController(
     context: Context,
@@ -96,8 +95,13 @@ class OverlaySubtitleController(
     private var currentPopupExample = ""
 
     private var params: WindowManager.LayoutParams? = null
-    private lateinit var rootContainer: LinearLayout
+    private lateinit var rootContainer: OverlayRootLayout
     private lateinit var subtitleCard: LinearLayout
+    private lateinit var liveTickerBar: LinearLayout
+    private lateinit var liveTickerStatusView: TextView
+    private lateinit var liveTickerEnglishView: TextView
+    private lateinit var liveTickerVietnameseView: TextView
+
     private lateinit var prevScrollView: ScrollView
     private lateinit var liveEnglishScrollView: ScrollView
     private lateinit var liveViScrollView: ScrollView
@@ -108,7 +112,6 @@ class OverlaySubtitleController(
     private lateinit var statusLabelView: TextView
     private lateinit var opacityBtn: TextView
     private lateinit var pauseBtn: TextView
-    private lateinit var frozenHintView: TextView
 
     private lateinit var prevEnglishTextView: TextView
     private lateinit var prevVietnameseTextView: TextView
@@ -123,6 +126,17 @@ class OverlaySubtitleController(
     private lateinit var wordMetaView: TextView
     private lateinit var wordSourceView: TextView
     private lateinit var wordMeaningView: TextView
+
+    /** View gốc bắt sự kiện chạm bên ngoài cửa sổ nổi (ACTION_OUTSIDE) để tự đóng popup tra từ. */
+    private inner class OverlayRootLayout(context: Context) : LinearLayout(context) {
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && selectedToken != null) {
+                dismissWordCard(notifyEnd = true)
+                return false
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
 
     init {
         buildViews()
@@ -167,6 +181,7 @@ class OverlaySubtitleController(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
@@ -179,6 +194,7 @@ class OverlaySubtitleController(
             applyCardDimensions()
             applyBackgroundAndTypography()
             prevVietnameseTextView.visibility = if (showPreviousVietnamese) View.VISIBLE else View.GONE
+            liveTickerBar.visibility = View.GONE
             wordCard.visibility = View.GONE
             subtitleCard.visibility = View.VISIBLE
             miniPill.visibility = View.GONE
@@ -236,14 +252,10 @@ class OverlaySubtitleController(
             miniPill.text = if (isFrozen) "● SubTap (giữ)" else "● SubTap"
             miniPill.setTextColor(dotColor)
 
-            frozenHintView.visibility = if (isFrozen) View.VISIBLE else View.GONE
-            frozenHintView.text = when {
-                state.isFrozenForLookup -> "⏸ Đang giữ câu để tra từ"
-                state.isManuallyPaused -> "⏸ Đang tạm dừng phụ đề"
-                else -> ""
-            }
+            // Luôn cập nhật thanh Live thời gian thực ở trên cùng khi đang giữ câu để tra từ / tạm dừng
+            renderLiveTicker(state)
 
-            // Khi thẻ dịch từ đang mở thì không vẽ đè 2 vùng tiếng Anh để giữ nguyên từ đang chạm
+            // Khi thẻ dịch từ đang mở thì đóng băng hoàn toàn 2 tầng câu phía dưới
             if (selectedToken == null) {
                 val prevChanged = renderedPrevEnglish != state.previousLine?.english.orEmpty() ||
                     renderedPrevVietnamese != state.previousLine?.vietnamese.orEmpty()
@@ -257,43 +269,106 @@ class OverlaySubtitleController(
                 renderPreviousVietnamese()
                 renderLiveEnglishSpans()
 
+                val viText = when {
+                    state.vietnameseDraft.isNotBlank() -> state.vietnameseDraft
+                    state.fullEnglishText.isBlank() -> "Mở video hoặc livestream tiếng Anh để bắt đầu dịch..."
+                    else -> "Đang dịch..."
+                }
+                liveVietnameseTextView.text = viText
+                liveVietnameseTextView.setTextColor(
+                    when {
+                        state.vietnameseDraft.isBlank() -> Color.parseColor("#8A96AA")
+                        !state.isTranslationFinal -> Color.parseColor("#C2CEE0")
+                        else -> Color.parseColor("#F1F5FA")
+                    }
+                )
+
                 if (prevChanged) {
                     prevScrollView.post { prevScrollView.scrollTo(0, 0) }
                 }
-            }
-
-            val viText = when {
-                state.vietnameseDraft.isNotBlank() -> state.vietnameseDraft
-                state.fullEnglishText.isBlank() -> "Mở video hoặc livestream tiếng Anh để bắt đầu dịch..."
-                else -> "Đang dịch..."
-            }
-            liveVietnameseTextView.text = viText
-            liveVietnameseTextView.setTextColor(
-                when {
-                    state.vietnameseDraft.isBlank() -> Color.parseColor("#8A96AA")
-                    !state.isTranslationFinal -> Color.parseColor("#C2CEE0")
-                    else -> Color.parseColor("#F1F5FA")
+                if (!isFrozen) {
+                    liveEnglishScrollView.post { liveEnglishScrollView.fullScroll(View.FOCUS_DOWN) }
+                    liveViScrollView.post { liveViScrollView.fullScroll(View.FOCUS_DOWN) }
                 }
-            )
-
-            if (!isFrozen) {
-                liveEnglishScrollView.post { liveEnglishScrollView.fullScroll(View.FOCUS_DOWN) }
-                liveViScrollView.post { liveViScrollView.fullScroll(View.FOCUS_DOWN) }
             }
         }
     }
 
+    private fun renderLiveTicker(state: LiveSubtitleState) {
+        val showTicker = state.isEffectivelyFrozen
+        liveTickerBar.visibility = if (showTicker) View.VISIBLE else View.GONE
+        if (!showTicker) return
+
+        liveTickerStatusView.text = if (state.isFrozenForLookup) {
+            "⏸ Giữ câu bên dưới • chạm ngoài để đóng"
+        } else {
+            "⏸ Đang tạm dừng bên dưới"
+        }
+
+        val stable = state.liveTickerStableEnglish.trim()
+        val tail = state.liveTickerTailEnglish.trim()
+        if (stable.isEmpty() && tail.isEmpty()) {
+            liveTickerEnglishView.text = "Đang lắng nghe livestream thời gian thực..."
+            liveTickerEnglishView.setTextColor(Color.parseColor("#8AA39B"))
+        } else {
+            val builder = SpannableStringBuilder()
+            if (stable.isNotEmpty()) {
+                val start = builder.length
+                builder.append(stable)
+                builder.setSpan(
+                    ForegroundColorSpan(Color.WHITE),
+                    start,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            if (tail.isNotEmpty()) {
+                if (builder.isNotEmpty()) builder.append(' ')
+                val start = builder.length
+                builder.append(tail)
+                builder.setSpan(
+                    ForegroundColorSpan(Color.parseColor("#9EC5FE")),
+                    start,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            liveTickerEnglishView.text = builder
+        }
+
+        val liveVi = state.liveTickerVietnamese.trim()
+        liveTickerVietnameseView.text = if (liveVi.isNotEmpty()) {
+            liveVi
+        } else if (stable.isNotEmpty() || tail.isNotEmpty()) {
+            "Đang dịch trực tiếp..."
+        } else {
+            ""
+        }
+        liveTickerVietnameseView.visibility =
+            if (liveTickerVietnameseView.text.isNotBlank()) View.VISIBLE else View.GONE
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildViews() {
-        rootContainer = LinearLayout(appContext).apply {
+        rootContainer = OverlayRootLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            setOnClickListener {
+                if (selectedToken != null) dismissWordCard(notifyEnd = true)
+            }
+        }
+
+        val dismissIfOpenListener = View.OnClickListener {
+            if (selectedToken != null) {
+                dismissWordCard(notifyEnd = true)
+            }
         }
 
         // --- Thẻ dịch từng từ nổi ngay trên/dưới phụ đề ---
         wordCard = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            isClickable = true
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -411,10 +486,11 @@ class OverlaySubtitleController(
         wordCard.addView(wordMeaningView)
         wordCard.addView(wordActionRow)
 
-        // --- Hộp phụ đề chính: chiều cao cố định 2/5 màn hình, chia 2 tầng chống nhảy chữ ---
+        // --- Hộp phụ đề chính: chiều cao cố định 2/5 màn hình, chia tầng chống nhảy chữ ---
         subtitleCard = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(6), dp(10), dp(4))
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(300)
@@ -496,26 +572,91 @@ class OverlaySubtitleController(
         headerRow.addView(collapseBtn)
         headerRow.addView(closeBtn)
 
-        frozenHintView = TextView(appContext).apply {
+        // ===== THANH LIVE THỜI GIAN THỰC Ở TRÊN CÙNG (HIỆN KHI ĐANG GIỮ CÂU ĐỂ TRA TỪ) =====
+        liveTickerBar = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setTextColor(Color.parseColor("#FFE066"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            background = roundedBox(Color.parseColor("#33FFE066"), 10f)
+            setPadding(dp(8), dp(4), dp(8), dp(5))
+            background = roundedBox(
+                fillColor = Color.argb(215, 18, 38, 32),
+                radiusDp = 8f,
+                strokeColor = Color.parseColor("#3B8F6B")
+            )
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(4)
+                bottomMargin = dp(5)
             }
         }
+
+        val tickerTopRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val tickerLiveBadge = TextView(appContext).apply {
+            text = "● LIVE TRỰC TIẾP"
+            setTextColor(Color.parseColor("#7BE0A8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        liveTickerStatusView = TextView(appContext).apply {
+            text = "⏸ Giữ câu bên dưới • chạm ngoài để đóng"
+            setTextColor(Color.parseColor("#FFE066"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            }
+        }
+
+        tickerTopRow.addView(tickerLiveBadge)
+        tickerTopRow.addView(liveTickerStatusView)
+
+        liveTickerEnglishView = TextView(appContext).apply {
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.START
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(2), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        liveTickerVietnameseView = TextView(appContext).apply {
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.START
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(Color.parseColor("#C9F2DC"))
+            setPadding(0, dp(1), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        liveTickerBar.addView(tickerTopRow)
+        liveTickerBar.addView(liveTickerEnglishView)
+        liveTickerBar.addView(liveTickerVietnameseView)
 
         // ===== TẦNG 1 (CỐ ĐỊNH 42%): CÂU HOÀN THIỆN PHÍA TRƯỚC (ANH + VIỆT) =====
         val prevSection = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(4), dp(6), dp(4))
             background = roundedBox(Color.argb(65, 255, 255, 255), 8f)
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -528,6 +669,7 @@ class OverlaySubtitleController(
             setTextColor(Color.parseColor("#7D8CA3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -551,6 +693,7 @@ class OverlaySubtitleController(
             setTextColor(Color.parseColor("#8D9EB8"))
             setLineSpacing(dpF(1f), 1.04f)
             setPadding(0, dp(1), 0, dp(2))
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -559,6 +702,7 @@ class OverlaySubtitleController(
 
         val prevContentCol = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -569,6 +713,7 @@ class OverlaySubtitleController(
 
         prevScrollView = ScrollView(appContext).apply {
             isVerticalScrollBarEnabled = true
+            isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -580,7 +725,6 @@ class OverlaySubtitleController(
         prevSection.addView(prevBadge)
         prevSection.addView(prevScrollView)
 
-        // Đường phân cách cố định vị trí giữa tầng câu trước và tầng live
         val sectionDivider = View(appContext).apply {
             setBackgroundColor(Color.parseColor("#334157"))
             layoutParams = LinearLayout.LayoutParams(
@@ -596,6 +740,7 @@ class OverlaySubtitleController(
         val liveSection = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(2), dp(4), dp(2))
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -608,6 +753,7 @@ class OverlaySubtitleController(
             setTextColor(Color.parseColor("#9EC5FE"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -626,9 +772,9 @@ class OverlaySubtitleController(
         }
         attachEnglishWordTap(liveEnglishTextView, isFromPreviousLine = false)
 
-        // Khóa cố định khung trên trong tầng Live cho chữ tiếng Anh mới chảy ra
         liveEnglishScrollView = ScrollView(appContext).apply {
             isVerticalScrollBarEnabled = true
+            isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -653,15 +799,16 @@ class OverlaySubtitleController(
             setTextColor(Color.parseColor("#F1F5FA"))
             setLineSpacing(dpF(1.5f), 1.05f)
             setPadding(0, dp(1), 0, dp(2))
+            setOnClickListener(dismissIfOpenListener)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // Khóa cố định khung dưới trong tầng Live cho bản dịch tiếng Việt đang cuốn chiếu
         liveViScrollView = ScrollView(appContext).apply {
             isVerticalScrollBarEnabled = true
+            isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -675,7 +822,6 @@ class OverlaySubtitleController(
         liveSection.addView(liveSubDivider)
         liveSection.addView(liveViScrollView)
 
-        // Thanh chân cửa sổ chứa tay cầm kéo chỉnh kích thước ⤡
         val footerRow = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -716,7 +862,7 @@ class OverlaySubtitleController(
         footerRow.addView(resizeHandleView)
 
         subtitleCard.addView(headerRow)
-        subtitleCard.addView(frozenHintView)
+        subtitleCard.addView(liveTickerBar)
         subtitleCard.addView(prevSection)
         subtitleCard.addView(sectionDivider)
         subtitleCard.addView(liveSection)
@@ -845,6 +991,14 @@ class OverlaySubtitleController(
             strokeColor = Color.parseColor("#4A556E")
         )
 
+        liveTickerEnglishView.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            (fontSizeSp - 3f).coerceIn(11.5f, 15.5f)
+        )
+        liveTickerVietnameseView.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            (fontSizeSp - 4f).coerceIn(10.5f, 14f)
+        )
         prevEnglishTextView.setTextSize(
             TypedValue.COMPLEX_UNIT_SP,
             (fontSizeSp - 2f).coerceAtLeast(11.5f)
@@ -1126,7 +1280,7 @@ class OverlaySubtitleController(
         rootContainer.post { clampOverlayBounds() }
     }
 
-    /** Kéo di chuyển cửa sổ tự do cả 2 chiều X và Y. */
+    /** Kéo di chuyển cửa sổ tự do cả 2 chiều X và Y; chạm nhẹ khi popup đang mở sẽ đóng popup. */
     @SuppressLint("ClickableViewAccessibility")
     private fun attachFreeDrag(view: View) {
         var downRawX = 0f
@@ -1167,6 +1321,8 @@ class OverlaySubtitleController(
                             .putInt(KEY_POS_X, savedPosX)
                             .putInt(KEY_POS_Y, savedPosY)
                             .apply()
+                    } else if (selectedToken != null) {
+                        dismissWordCard(notifyEnd = true)
                     }
                     true
                 }
@@ -1337,6 +1493,8 @@ class OverlaySubtitleController(
                         val tapped = findTappedWord(tv, spans, event.x, event.y)
                         if (tapped != null) {
                             handleWordTapped(tapped)
+                        } else if (selectedToken != null) {
+                            dismissWordCard(notifyEnd = true)
                         }
                     }
                     true
