@@ -468,6 +468,13 @@ class AudioCaptureService : Service() {
             onCloseAndStop = { stopCapture() }
         )
 
+        // Đồng bộ ngay lập tức công tắc bật/tắt bản dịch tiếng Việt của câu trước sang cửa sổ Live
+        serviceScope.launch {
+            TranslationConfigHub.showPrevViTranslation.collect { show ->
+                overlayController.setShowPreviousVietnamese(show)
+            }
+        }
+
         serviceScope.launch {
             liveController.uiState.collect { state ->
                 AudioCaptureHub.updateLiveSubtitle(state)
@@ -843,10 +850,6 @@ class AudioCaptureService : Service() {
         }
     }
 
-    /**
-     * Quét từng dòng OCR -> lọc bỏ rác thời gian/nút bấm/tên tác giả -> gộp các dòng cùng bong bóng tin nhắn
-     * hoặc cùng đoạn bình luận thành câu đầy đủ rồi mới dịch.
-     */
     private suspend fun extractMergedMessagesFromBitmap(
         bitmap: Bitmap,
         capW: Int,
@@ -887,10 +890,8 @@ class AudioCaptureService : Service() {
 
         if (validLines.isEmpty()) return emptyList()
 
-        // Sắp xếp từ trên xuống dưới, từ trái sang phải
         validLines.sortWith(compareBy<OcrLineBox> { it.box.top }.thenBy { it.box.left })
 
-        // Gộp các dòng thuộc cùng một tin nhắn / bình luận
         val mergedGroups = mutableListOf<MutableList<OcrLineBox>>()
         for (line in validLines) {
             val prevGroup = mergedGroups.lastOrNull()
@@ -920,8 +921,6 @@ class AudioCaptureService : Service() {
         val avgH = maxOf(prev.box.height(), next.box.height()).coerceAtLeast(14)
 
         val vGap = next.box.top - prev.box.bottom
-        // Dòng xuống hàng trong cùng 1 tin nhắn/bình luận có khoảng cách nhỏ hơn ~0.9x chiều cao chữ;
-        // giữa 2 bong bóng chat riêng hoặc 2 bình luận khác nhau thường lớn hơn >1.2x.
         if (vGap < -(avgH / 2) || vGap > (avgH * 0.92f).roundToInt()) {
             return false
         }
@@ -932,7 +931,6 @@ class AudioCaptureService : Service() {
         val sameRight = abs(next.box.right - first.box.right) <= alignTol ||
             abs(next.box.right - prev.box.right) <= alignTol
 
-        // Kiểm tra thêm độ chồng ngang để không gộp nhầm 2 cột hoàn toàn khác nhau
         val overlapW = min(prev.box.right, next.box.right) - maxOf(prev.box.left, next.box.left)
         val minW = min(prev.box.width(), next.box.width()).coerceAtLeast(1)
         val hasOverlap = overlapW >= (minW * 0.35f).roundToInt()
@@ -940,7 +938,6 @@ class AudioCaptureService : Service() {
         return (sameLeft || sameRight) && hasOverlap
     }
 
-    /** Khử các lỗi đặc trưng của ML Kit OCR trên chữ Việt (như đúp dấu: vâất -> vất, đưược -> được). */
     private fun fixVietnameseOcrGlitches(raw: String): String {
         var s = raw.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         for ((regex, repl) in VI_OCR_DOUBLE_VOWEL_FIXES) {
@@ -954,16 +951,13 @@ class AudioCaptureService : Service() {
         if (!text.any { it.isLetter() }) return true
 
         val lower = text.lowercase()
-        // 1. Mốc thời gian / ngày tháng (10:20 Hôm nay, 09:17, Hôm qua 14:30, 29/12/2026...)
         if (TIME_BANNER_REGEX.matches(text)) return true
         if (DATE_BANNER_REGEX.matches(text)) return true
         if (CONTAINS_TIME_WITH_DAY_REGEX.matches(lower)) return true
 
-        // 2. Dòng tên tác giả + thời gian bình luận Facebook / TikTok (Steve Lee · 7 giờ, Dipto Hossen · 53 phút...)
         if (AUTHOR_RELATIVE_TIME_REGEX.matches(text)) return true
         if (PURE_RELATIVE_TIME_REGEX.matches(lower)) return true
 
-        // 3. Các nút giao diện (Trả lời / Trả lài, Thích, Chia sẻ, Bình luận dưới tên...)
         if (REPLY_OR_ACTION_REGEX.matches(lower)) return true
         if (lower in UI_NOISE_EXACT) return true
         if (UI_NOISE_PREFIXES.any { lower.startsWith(it) }) return true
@@ -977,7 +971,6 @@ class AudioCaptureService : Service() {
         if (isNoiseLine(msg)) return true
         val words = msg.split(Regex("\\s+")).filter { it.any { ch -> ch.isLetter() } }
         if (words.isEmpty()) return true
-        // Bỏ qua các thẻ @tag tên riêng thuần túy trên Facebook (2-3 từ viết hoa đầu mỗi từ, không dấu Việt, không chứa động từ/từ nối)
         if (!VIETNAMESE_DIACRITIC_REGEX.containsMatchIn(msg) && words.size in 2..3) {
             val allCapitalized = words.all { it.firstOrNull()?.isUpperCase() == true }
             val hasCommonEn = words.any { it.lowercase() in COMMON_ENGLISH_WORDS }
@@ -989,12 +982,6 @@ class AudioCaptureService : Service() {
         return false
     }
 
-    /**
-     * Phân loại chuẩn chiều dịch:
-     * - Có dấu tiếng Việt -> Tiếng Việt (Việt -> Anh).
-     * - Không dấu nhưng có từ >= 2 từ thuần Việt không dấu (và nhiều hơn từ tiếng Anh) -> Tiếng Việt (Việt -> Anh).
-     * - Còn lại -> Tiếng Anh (Anh -> Việt).
-     */
     private fun isVietnameseMessage(text: String): Boolean {
         if (VIETNAMESE_DIACRITIC_REGEX.containsMatchIn(text)) return true
         val words = text.lowercase()
@@ -1027,6 +1014,7 @@ class AudioCaptureService : Service() {
     ) {
         sttQueue.clear()
         liveController.reset()
+        overlayController.setShowPreviousVietnamese(TranslationConfigHub.showPrevViTranslation.value)
 
         if (showOverlay && Settings.canDrawOverlays(this)) {
             overlayController.show()
