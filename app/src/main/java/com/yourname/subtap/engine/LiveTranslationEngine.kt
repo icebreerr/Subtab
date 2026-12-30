@@ -379,7 +379,10 @@ data class LiveSubtitleState(
     val vietnameseDraft: String = "",
     val isTranslationFinal: Boolean = false,
     val isFrozenForLookup: Boolean = false,
-    val isManuallyPaused: Boolean = false
+    val isManuallyPaused: Boolean = false,
+    val liveTickerStableEnglish: String = "",
+    val liveTickerTailEnglish: String = "",
+    val liveTickerVietnamese: String = ""
 ) {
     val fullEnglishText: String
         get() = listOf(stableEnglish, liveTailEnglish)
@@ -448,7 +451,7 @@ class LiveSubtitleController(
         )
         revision++
 
-        pushToUiIfNotFrozen()
+        pushToUi()
         ensureRollingTranslationLoop()
     }
 
@@ -479,7 +482,7 @@ class LiveSubtitleController(
         lastEventWasFinal = true
         revision++
         rollingTranslationJob?.cancel()
-        pushToUiIfNotFrozen()
+        pushToUi()
 
         scope.launch {
             val translated = translateEnToVi(cleaned)
@@ -494,12 +497,19 @@ class LiveSubtitleController(
                     previousLine = latestState.previousLine?.copy(vietnamese = translated)
                 )
             }
-            pushToUiIfNotFrozen()
+            pushToUi()
         }
     }
 
     fun freezeForWordLookup() {
-        _uiState.update { it.copy(isFrozenForLookup = true) }
+        _uiState.update {
+            it.copy(
+                isFrozenForLookup = true,
+                liveTickerStableEnglish = latestState.stableEnglish,
+                liveTickerTailEnglish = latestState.liveTailEnglish,
+                liveTickerVietnamese = latestState.vietnameseDraft
+            )
+        }
     }
 
     fun resumeLive() {
@@ -509,14 +519,24 @@ class LiveSubtitleController(
         } else {
             _uiState.value = latestState.copy(
                 isFrozenForLookup = false,
-                isManuallyPaused = false
+                isManuallyPaused = false,
+                liveTickerStableEnglish = latestState.stableEnglish,
+                liveTickerTailEnglish = latestState.liveTailEnglish,
+                liveTickerVietnamese = latestState.vietnameseDraft
             )
         }
     }
 
     fun setManualPaused(paused: Boolean) {
         if (paused) {
-            _uiState.update { it.copy(isManuallyPaused = true) }
+            _uiState.update {
+                it.copy(
+                    isManuallyPaused = true,
+                    liveTickerStableEnglish = latestState.stableEnglish,
+                    liveTickerTailEnglish = latestState.liveTailEnglish,
+                    liveTickerVietnamese = latestState.vietnameseDraft
+                )
+            }
         } else {
             val lookupFrozen = _uiState.value.isFrozenForLookup
             if (lookupFrozen) {
@@ -524,7 +544,10 @@ class LiveSubtitleController(
             } else {
                 _uiState.value = latestState.copy(
                     isFrozenForLookup = false,
-                    isManuallyPaused = false
+                    isManuallyPaused = false,
+                    liveTickerStableEnglish = latestState.stableEnglish,
+                    liveTickerTailEnglish = latestState.liveTailEnglish,
+                    liveTickerVietnamese = latestState.vietnameseDraft
                 )
             }
         }
@@ -543,12 +566,23 @@ class LiveSubtitleController(
         lastTranslateTimeMs = 0L
     }
 
-    private fun pushToUiIfNotFrozen() {
+    private fun pushToUi() {
         val cur = _uiState.value
         if (!cur.isFrozenForLookup && !cur.isManuallyPaused) {
             _uiState.value = latestState.copy(
                 isFrozenForLookup = false,
-                isManuallyPaused = false
+                isManuallyPaused = false,
+                liveTickerStableEnglish = latestState.stableEnglish,
+                liveTickerTailEnglish = latestState.liveTailEnglish,
+                liveTickerVietnamese = latestState.vietnameseDraft
+            )
+        } else {
+            // Đang giữ câu để tra từ / tạm dừng:
+            // Giữ nguyên toàn bộ câu bị đóng băng bên dưới, chỉ cập nhật dòng Live thời gian thực phía trên cùng.
+            _uiState.value = cur.copy(
+                liveTickerStableEnglish = latestState.stableEnglish,
+                liveTickerTailEnglish = latestState.liveTailEnglish,
+                liveTickerVietnamese = latestState.vietnameseDraft
             )
         }
     }
@@ -588,7 +622,7 @@ class LiveSubtitleController(
                     latestState.fullEnglishText.isNotBlank()
                 ) {
                     latestState = latestState.copy(vietnameseDraft = translated)
-                    pushToUiIfNotFrozen()
+                    pushToUi()
                 }
             }
         }
