@@ -13,12 +13,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -35,9 +37,10 @@ data class BilingualChatItem(
 )
 
 /**
- * Cửa sổ nổi song ngữ cho mọi ứng dụng (Zalo, Facebook, TikTok, Chrome...):
- * - Tiếng Việt -> dịch cả câu sang Tiếng Anh (màu vàng).
- * - Tiếng Anh -> tự động đảo chiều dịch cả câu sang Tiếng Việt (màu xanh ngọc sáng).
+ * Cửa sổ nổi song ngữ cho Zalo & mọi ứng dụng:
+ * - Tự do kéo chỉnh chiều rộng & chiều cao qua góc ⤡ (chạm đúp ⤡ để đặt lại mặc định).
+ * - Kéo thanh tiêu đề để di chuyển tự do mọi vị trí X/Y trên màn hình.
+ * - Tự động báo tọa độ thật cho bộ OCR bỏ qua vùng bảng dịch khi đã chỉnh cỡ.
  */
 class ZaloBilingualOverlayController(
     context: Context,
@@ -52,7 +55,13 @@ class ZaloBilingualOverlayController(
     private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
 
     private var fontSizeSp: Float = prefs.getFloat(KEY_FONT_SIZE, 14.5f).coerceIn(12f, 20f)
+    private var savedPosX: Int = prefs.getInt(KEY_POS_X, -1)
     private var savedPosY: Int = prefs.getInt(KEY_POS_Y, -1)
+    private var savedWidthPx: Int = prefs.getInt(KEY_WIDTH_PX, -1)
+    private var savedHeightPx: Int = prefs.getInt(KEY_HEIGHT_PX, -1)
+
+    private var currentWidthPx: Int = 0
+    private var currentHeightPx: Int = 0
 
     private var isShowing = false
     private var isCollapsed = false
@@ -62,7 +71,7 @@ class ZaloBilingualOverlayController(
     private var params: WindowManager.LayoutParams? = null
     private lateinit var rootContainer: LinearLayout
     private lateinit var mainCard: LinearLayout
-    private lateinit var scrollView: MaxHeightScrollView
+    private lateinit var scrollView: ScrollView
     private lateinit var listContainer: LinearLayout
     private lateinit var miniPill: TextView
 
@@ -70,6 +79,8 @@ class ZaloBilingualOverlayController(
     private lateinit var statusTitleView: TextView
     private lateinit var pauseBtn: TextView
     private lateinit var hintTextView: TextView
+    private lateinit var resizeHintView: TextView
+    private lateinit var resizeHandleView: TextView
 
     init {
         buildViews()
@@ -85,20 +96,28 @@ class ZaloBilingualOverlayController(
 
             isCollapsed = false
             val (screenW, screenH) = screenSize()
+            currentWidthPx = resolveWidth(screenW)
+            currentHeightPx = resolveHeight(screenH)
+
+            val defaultX = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
             val defaultY = safeTopY() + dp(6)
-            val initialY = if (savedPosY >= 0) savedPosY else defaultY
+            val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
+            val maxY = (screenH - currentHeightPx - dp(12)).coerceAtLeast(safeTopY())
+
+            val initialX = (if (savedPosX >= 0) savedPosX else defaultX).coerceIn(dp(4), maxX)
+            val initialY = (if (savedPosY >= 0) savedPosY else defaultY).coerceIn(safeTopY(), maxY)
 
             val lp = WindowManager.LayoutParams(
-                expandedWidth(screenW),
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                currentWidthPx,
+                currentHeightPx,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                x = 0
-                y = initialY.coerceIn(safeTopY(), (screenH - dp(120)).coerceAtLeast(safeTopY()))
+                gravity = Gravity.TOP or Gravity.START
+                x = initialX
+                y = initialY
             }
 
             params = lp
@@ -127,13 +146,19 @@ class ZaloBilingualOverlayController(
             val lp = params ?: return@runOnMain
             val (screenW, screenH) = screenSize()
             if (!isCollapsed) {
-                lp.width = expandedWidth(screenW)
-                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                lp.x = 0
+                currentWidthPx = resolveWidth(screenW)
+                currentHeightPx = resolveHeight(screenH)
+                lp.width = currentWidthPx
+                lp.height = currentHeightPx
+                lp.gravity = Gravity.TOP or Gravity.START
+                val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
+                val maxY = (screenH - currentHeightPx - dp(12)).coerceAtLeast(safeTopY())
+                lp.x = lp.x.coerceIn(dp(4), maxX)
+                lp.y = lp.y.coerceIn(safeTopY(), maxY)
+            } else {
+                lp.y = lp.y.coerceIn(safeTopY(), (screenH - dp(60)).coerceAtLeast(safeTopY()))
             }
-            lp.y = lp.y.coerceIn(safeTopY(), (screenH - dp(90)).coerceAtLeast(safeTopY()))
             safeUpdateLayout()
-            rootContainer.post { clampOverlayY() }
         }
     }
 
@@ -172,10 +197,12 @@ class ZaloBilingualOverlayController(
 
         if (items.isEmpty()) {
             hintTextView.visibility = View.VISIBLE
+            scrollView.visibility = View.GONE
             return
         }
 
         hintTextView.visibility = View.GONE
+        scrollView.visibility = View.VISIBLE
 
         items.forEachIndexed { idx, item ->
             val itemBox = LinearLayout(appContext).apply {
@@ -194,7 +221,6 @@ class ZaloBilingualOverlayController(
                 }
             }
 
-            // Dòng 1: Văn bản gốc
             val origView = TextView(appContext).apply {
                 text = if (item.isViToEn) "🇻🇳 ${item.original}" else "🇬🇧 ${item.original}"
                 setTextColor(Color.parseColor("#B8C4D8"))
@@ -202,7 +228,6 @@ class ZaloBilingualOverlayController(
                 setLineSpacing(dpF(1f), 1.05f)
             }
 
-            // Dòng 2: Bản dịch tương ứng (tự đảo chiều)
             val transView = TextView(appContext).apply {
                 text = if (item.isViToEn) "🇬🇧 ${item.translated}" else "🇻🇳 ${item.translated}"
                 setTextColor(if (item.isViToEn) Color.parseColor("#FFE066") else Color.parseColor("#8CF0BA"))
@@ -276,7 +301,6 @@ class ZaloBilingualOverlayController(
         if (!isPaused) {
             scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
         }
-        rootContainer.post { clampOverlayY() }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -288,7 +312,7 @@ class ZaloBilingualOverlayController(
 
         mainCard = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(7), dp(10), dp(9))
+            setPadding(dp(10), dp(7), dp(10), dp(5))
             background = roundedBox(
                 fillColor = Color.argb(232, 14, 18, 27),
                 radiusDp = 14f,
@@ -296,7 +320,7 @@ class ZaloBilingualOverlayController(
             )
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.MATCH_PARENT
             )
         }
 
@@ -313,7 +337,7 @@ class ZaloBilingualOverlayController(
         val dragHandle = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(2), dp(6), dp(2))
+            setPadding(dp(2), dp(3), dp(4), dp(3))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -324,16 +348,17 @@ class ZaloBilingualOverlayController(
         }
 
         statusTitleView = TextView(appContext).apply {
-            text = " Song Ngữ 2 Chiều (kéo)"
+            text = " Song Ngữ 2 Chiều"
             setTextColor(Color.parseColor("#E3E9F4"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
 
         dragHandle.addView(statusDotView)
         dragHandle.addView(statusTitleView)
-        attachVerticalDrag(dragHandle)
+        attachFreeDrag(dragHandle)
 
         val fontDownBtn = makeHeaderButton("A-") {
             fontSizeSp = (fontSizeSp - 1.5f).coerceAtLeast(12f)
@@ -366,12 +391,25 @@ class ZaloBilingualOverlayController(
         headerRow.addView(collapseBtn)
         headerRow.addView(closeBtn)
 
+        // Vùng nội dung giữa tự co giãn theo chiều cao cửa sổ
+        val bodyContainer = FrameLayout(appContext).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
         hintTextView = TextView(appContext).apply {
             text = "Mở Zalo, Facebook, TikTok... hệ thống sẽ tự nhận diện câu đầy đủ và dịch 2 chiều Việt ⇄ Anh."
             setTextColor(Color.parseColor("#A7B4C8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.CENTER
             setPadding(dp(6), dp(8), dp(6), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
 
         listContainer = LinearLayout(appContext).apply {
@@ -382,18 +420,62 @@ class ZaloBilingualOverlayController(
             )
         }
 
-        scrollView = MaxHeightScrollView(appContext, dp(245)).apply {
+        scrollView = ScrollView(appContext).apply {
             isVerticalScrollBarEnabled = true
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
             addView(listContainer)
         }
 
+        bodyContainer.addView(hintTextView)
+        bodyContainer.addView(scrollView)
+
+        // Thanh chân cửa sổ chứa tay cầm kéo chỉnh kích thước ⤡
+        val footerRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        resizeHintView = TextView(appContext).apply {
+            text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+            setTextColor(Color.parseColor("#7D8A9E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(4), dp(3), dp(6), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        attachFreeDrag(resizeHintView)
+
+        resizeHandleView = TextView(appContext).apply {
+            text = "⤡"
+            setTextColor(Color.parseColor("#FFE066"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(2), dp(6), dp(2))
+            background = roundedBox(Color.parseColor("#24FFE066"), 8f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        attachCornerResize(resizeHandleView)
+
+        footerRow.addView(resizeHintView)
+        footerRow.addView(resizeHandleView)
+
         mainCard.addView(headerRow)
-        mainCard.addView(hintTextView)
-        mainCard.addView(scrollView)
+        mainCard.addView(bodyContainer)
+        mainCard.addView(footerRow)
 
         miniPill = TextView(appContext).apply {
             text = "● Song Ngữ"
@@ -418,6 +500,26 @@ class ZaloBilingualOverlayController(
         rootContainer.addView(miniPill)
     }
 
+    private fun resolveWidth(screenW: Int): Int {
+        val minW = minWidthPx()
+        val maxW = maxWidthPx(screenW)
+        val defaultW = (screenW - dp(18)).coerceIn(minW, maxW)
+        return if (savedWidthPx > 0) savedWidthPx.coerceIn(minW, maxW) else defaultW
+    }
+
+    private fun resolveHeight(screenH: Int): Int {
+        val minH = minHeightPx()
+        val maxH = maxHeightPx(screenH)
+        val defaultH = (screenH * 0.36f).roundToInt().coerceIn(minH, maxH)
+        return if (savedHeightPx > 0) savedHeightPx.coerceIn(minH, maxH) else defaultH
+    }
+
+    private fun minWidthPx(): Int = dp(235)
+    private fun maxWidthPx(screenW: Int): Int = (screenW - dp(8)).coerceAtLeast(minWidthPx())
+    private fun minHeightPx(): Int = dp(150)
+    private fun maxHeightPx(screenH: Int): Int =
+        (screenH * 0.80f).roundToInt().coerceAtLeast(minHeightPx())
+
     private fun makeHeaderButton(
         label: String,
         textColor: Int = Color.parseColor("#DCE3EE"),
@@ -429,13 +531,13 @@ class ZaloBilingualOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(3), dp(6), dp(3))
+            setPadding(dp(5), dp(3), dp(5), dp(3))
             background = roundedBox(Color.parseColor("#2AFFFFFF"), 6f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4)
+                marginStart = dp(3)
             }
             setOnClickListener { onClick() }
         }
@@ -449,6 +551,7 @@ class ZaloBilingualOverlayController(
 
         val (_, screenH) = screenSize()
         lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
         lp.gravity = Gravity.TOP or Gravity.END
         lp.x = dp(10)
         lp.y = lp.y.coerceIn(safeTopY(), (screenH - dp(60)).coerceAtLeast(safeTopY()))
@@ -462,35 +565,50 @@ class ZaloBilingualOverlayController(
         mainCard.visibility = View.VISIBLE
 
         val (screenW, screenH) = screenSize()
-        lp.width = expandedWidth(screenW)
-        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        lp.x = 0
-        lp.y = (if (savedPosY >= 0) savedPosY else lp.y)
-            .coerceIn(safeTopY(), (screenH - dp(120)).coerceAtLeast(safeTopY()))
+        currentWidthPx = resolveWidth(screenW)
+        currentHeightPx = resolveHeight(screenH)
+
+        val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
+        val maxY = (screenH - currentHeightPx - dp(12)).coerceAtLeast(safeTopY())
+        val defaultX = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
+
+        lp.width = currentWidthPx
+        lp.height = currentHeightPx
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = (if (savedPosX >= 0) savedPosX else defaultX).coerceIn(dp(4), maxX)
+        lp.y = (if (savedPosY >= 0) savedPosY else lp.y).coerceIn(safeTopY(), maxY)
         safeUpdateLayout()
         renderItemsInternal(latestItems)
     }
 
+    /** Kéo di chuyển cửa sổ tự do cả 2 chiều X và Y. */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachVerticalDrag(view: View) {
+    private fun attachFreeDrag(view: View) {
+        var downRawX = 0f
         var downRawY = 0f
+        var startX = 0
         var startY = 0
         var moved = false
         view.setOnTouchListener { _, event ->
             val lp = params ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
                     downRawY = event.rawY
+                    startX = lp.x
                     startY = lp.y
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).roundToInt()
                     val dy = (event.rawY - downRawY).roundToInt()
-                    if (abs(dy) > touchSlop) moved = true
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) moved = true
                     if (moved) {
-                        val (_, screenH) = screenSize()
-                        val maxY = (screenH - rootContainer.height - dp(8)).coerceAtLeast(safeTopY())
+                        val (screenW, screenH) = screenSize()
+                        val maxX = (screenW - lp.width - dp(4)).coerceAtLeast(dp(4))
+                        val maxY = (screenH - lp.height - dp(8)).coerceAtLeast(safeTopY())
+                        lp.x = (startX + dx).coerceIn(dp(4), maxX)
                         lp.y = (startY + dy).coerceIn(safeTopY(), maxY)
                         safeUpdateLayout()
                     }
@@ -498,10 +616,110 @@ class ZaloBilingualOverlayController(
                 }
                 MotionEvent.ACTION_UP -> {
                     if (moved) {
+                        savedPosX = lp.x
                         savedPosY = lp.y
-                        prefs.edit().putInt(KEY_POS_Y, savedPosY).apply()
+                        prefs.edit()
+                            .putInt(KEY_POS_X, savedPosX)
+                            .putInt(KEY_POS_Y, savedPosY)
+                            .apply()
                     }
                     true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** Kéo góc ⤡ để chỉnh tự do chiều rộng & chiều cao; chạm đúp để đặt lại kích thước mặc định. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachCornerResize(view: View) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startW = 0
+        var startH = 0
+        var moved = false
+        var lastTapTimeMs = 0L
+
+        view.setOnTouchListener { _, event ->
+            val lp = params ?: return@setOnTouchListener false
+            val (screenW, screenH) = screenSize()
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startW = currentWidthPx
+                    startH = currentHeightPx
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).roundToInt()
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (abs(dx) > touchSlop / 2 || abs(dy) > touchSlop / 2) moved = true
+                    if (moved) {
+                        val newW = (startW + dx).coerceIn(minWidthPx(), maxWidthPx(screenW))
+                        val newH = (startH + dy).coerceIn(minHeightPx(), maxHeightPx(screenH))
+                        currentWidthPx = newW
+                        currentHeightPx = newH
+
+                        lp.width = newW
+                        lp.height = newH
+                        val maxX = (screenW - newW - dp(4)).coerceAtLeast(dp(4))
+                        val maxY = (screenH - newH - dp(12)).coerceAtLeast(safeTopY())
+                        lp.x = lp.x.coerceIn(dp(4), maxX)
+                        lp.y = lp.y.coerceIn(safeTopY(), maxY)
+
+                        safeUpdateLayout()
+
+                        val pctH = ((newH * 100f) / screenH.coerceAtLeast(1)).roundToInt()
+                        resizeHintView.text = "Cỡ: ${pxToDp(newW)} × ${pxToDp(newH)} ($pctH% cao)"
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    resizeHintView.text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+                    if (moved) {
+                        savedWidthPx = currentWidthPx
+                        savedHeightPx = currentHeightPx
+                        savedPosX = lp.x
+                        savedPosY = lp.y
+                        prefs.edit()
+                            .putInt(KEY_WIDTH_PX, savedWidthPx)
+                            .putInt(KEY_HEIGHT_PX, savedHeightPx)
+                            .putInt(KEY_POS_X, savedPosX)
+                            .putInt(KEY_POS_Y, savedPosY)
+                            .apply()
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapTimeMs <= 360L) {
+                            lastTapTimeMs = 0L
+                            savedWidthPx = -1
+                            savedHeightPx = -1
+                            savedPosX = -1
+                            prefs.edit()
+                                .remove(KEY_WIDTH_PX)
+                                .remove(KEY_HEIGHT_PX)
+                                .remove(KEY_POS_X)
+                                .apply()
+                            currentWidthPx = resolveWidth(screenW)
+                            currentHeightPx = resolveHeight(screenH)
+                            lp.width = currentWidthPx
+                            lp.height = currentHeightPx
+                            lp.x = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
+                            val maxY = (screenH - currentHeightPx - dp(12)).coerceAtLeast(safeTopY())
+                            lp.y = lp.y.coerceIn(safeTopY(), maxY)
+                            safeUpdateLayout()
+                            Toast.makeText(appContext, "Đã đặt lại kích thước mặc định", Toast.LENGTH_SHORT).show()
+                        } else {
+                            lastTapTimeMs = now
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    resizeHintView.text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+                    false
                 }
                 else -> false
             }
@@ -542,20 +760,6 @@ class ZaloBilingualOverlayController(
         }
     }
 
-    private fun clampOverlayY() {
-        if (!isShowing) return
-        val lp = params ?: return
-        val (_, screenH) = screenSize()
-        val h = rootContainer.height
-        if (h <= 0) return
-        val maxY = (screenH - h - dp(12)).coerceAtLeast(safeTopY())
-        val clamped = lp.y.coerceIn(safeTopY(), maxY)
-        if (clamped != lp.y) {
-            lp.y = clamped
-            safeUpdateLayout()
-        }
-    }
-
     private fun safeUpdateLayout() {
         if (!isShowing) return
         val lp = params ?: return
@@ -571,9 +775,6 @@ class ZaloBilingualOverlayController(
             dm.widthPixels to dm.heightPixels
         }
     }
-
-    private fun expandedWidth(screenW: Int): Int =
-        (screenW - dp(18)).coerceAtLeast(dp(260))
 
     private fun safeTopY(): Int {
         val resId = appContext.resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -602,6 +803,9 @@ class ZaloBilingualOverlayController(
     private fun dpF(value: Float): Float =
         value * appContext.resources.displayMetrics.density
 
+    private fun pxToDp(px: Int): Int =
+        (px / appContext.resources.displayMetrics.density).roundToInt()
+
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
@@ -610,19 +814,12 @@ class ZaloBilingualOverlayController(
         }
     }
 
-    private class MaxHeightScrollView(
-        context: Context,
-        private val maxHeightPx: Int
-    ) : ScrollView(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
-            super.onMeasure(widthMeasureSpec, cappedSpec)
-        }
-    }
-
     companion object {
         private const val PREFS_NAME = "subtap_zalo_overlay_prefs"
         private const val KEY_FONT_SIZE = "zalo_font_size_sp"
+        private const val KEY_POS_X = "zalo_pos_x"
         private const val KEY_POS_Y = "zalo_pos_y"
+        private const val KEY_WIDTH_PX = "zalo_width_px"
+        private const val KEY_HEIGHT_PX = "zalo_height_px"
     }
 }
