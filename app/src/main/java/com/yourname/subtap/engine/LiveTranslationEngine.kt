@@ -32,11 +32,12 @@ sealed interface ModelStatus {
     data class Error(val message: String) : ModelStatus
 }
 
-/** Lưu cấu hình chế độ dịch mượt AI (tùy chọn) trên máy. */
+/** Lưu cấu hình dịch mượt AI và tùy chọn hiển thị phụ đề Live trên máy. */
 object TranslationConfigHub {
     private const val PREFS_NAME = "subtap_translation_prefs"
     private const val KEY_USE_AI = "use_ai_smooth"
     private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+    private const val KEY_SHOW_PREV_VI = "show_prev_line_vi"
 
     @Volatile
     private var initialized = false
@@ -46,6 +47,9 @@ object TranslationConfigHub {
 
     private val _apiKey = MutableStateFlow("")
     val apiKey: StateFlow<String> = _apiKey.asStateFlow()
+
+    private val _showPrevLineVi = MutableStateFlow(true)
+    val showPrevLineVi: StateFlow<Boolean> = _showPrevLineVi.asStateFlow()
 
     private val _lastAiError = MutableStateFlow<String?>(null)
     val lastAiError: StateFlow<String?> = _lastAiError.asStateFlow()
@@ -58,6 +62,7 @@ object TranslationConfigHub {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _useAiSmooth.value = prefs.getBoolean(KEY_USE_AI, false)
         _apiKey.value = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty().trim()
+        _showPrevLineVi.value = prefs.getBoolean(KEY_SHOW_PREV_VI, true)
         initialized = true
     }
 
@@ -86,6 +91,16 @@ object TranslationConfigHub {
         _configVersion.value = _configVersion.value + 1
     }
 
+    fun setShowPrevLineVi(context: Context, show: Boolean) {
+        init(context)
+        _showPrevLineVi.value = show
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SHOW_PREV_VI, show)
+            .apply()
+    }
+
     internal fun reportAiError(message: String?) {
         _lastAiError.value = message
     }
@@ -105,12 +120,6 @@ private suspend fun Task<String>.awaitString(): String = suspendCancellableCorou
     addOnCanceledListener { if (cont.isActive) cont.cancel() }
 }
 
-/**
- * Bộ dịch 2 chiều Anh <-> Việt:
- * - Mặc định chạy hoàn toàn offline bằng Google ML Kit (có tiền xử lý khẩu ngữ Việt).
- * - Tùy chọn bật Dịch mượt AI (Gemini API) cho câu khẩu ngữ Zalo/Facebook tự nhiên như người bản xứ,
- *   tự động rơi về offline nếu mất mạng hoặc chưa có API key.
- */
 class OfflineEnViTranslator {
     private val enToViTranslator = Translation.getClient(
         TranslatorOptions.Builder()
@@ -151,7 +160,6 @@ class OfflineEnViTranslator {
         }
     }
 
-    /** Dịch offline Anh -> Việt (giữ tốc độ tức thì cho phụ đề livestream). */
     suspend fun translate(text: String): String {
         val cleaned = text.trim()
         if (isClosed || cleaned.isEmpty() || _modelStatus.value !is ModelStatus.Ready) {
@@ -203,7 +211,6 @@ class OfflineEnViTranslator {
         return direct
     }
 
-    /** Dịch offline Việt -> Anh kèm chuẩn hóa nhẹ khẩu ngữ & viết tắt phổ biến. */
     suspend fun translateViToEn(text: String): String {
         val cleaned = text.trim()
         if (isClosed || cleaned.isEmpty() || _modelStatus.value !is ModelStatus.Ready) {
@@ -217,12 +224,6 @@ class OfflineEnViTranslator {
         }
     }
 
-    /**
-     * Dịch thông minh cho màn hình song ngữ:
-     * - Nếu người dùng bật Dịch mượt AI + đã nhập Gemini API Key -> dịch mượt tự nhiên.
-     * - Nếu tắt, không có key hoặc mất mạng -> tự động rơi về ML Kit offline.
-     * Trả về Pair(bản dịch, đã dùng AI mượt hay không).
-     */
     suspend fun translateSmart(text: String, isViToEn: Boolean): Pair<String, Boolean> {
         val cleaned = text.trim()
         if (isClosed || cleaned.isEmpty()) return "" to false
