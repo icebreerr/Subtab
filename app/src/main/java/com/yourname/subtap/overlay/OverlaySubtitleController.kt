@@ -22,7 +22,9 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.yourname.subtap.data.SavedVocabItem
 import com.yourname.subtap.data.SharedWordDictionary
 import com.yourname.subtap.data.WordEntry
@@ -39,9 +41,10 @@ private data class WordSpanRange(
 )
 
 /**
- * Cửa sổ phụ đề nổi nhẹ (Native View trên WindowManager):
- * - Hiển thị câu tiếng Anh vừa nghe trước đó (màu xám sáng dịu) + câu đang nghe trực tiếp.
- * - Chạm từng từ (ở cả câu trước lẫn câu hiện tại) để tra nghĩa, nghe phát âm và lưu vào sổ từ vựng.
+ * Cửa sổ phụ đề nổi dịch Live:
+ * - Tự do kéo chỉnh kích thước rộng & cao bằng góc ⤡ (chạm đúp ⤡ để đặt lại mặc định).
+ * - Khóa chiều cao khung theo cỡ đã chọn (có cuộn bên trong) để chữ không nhảy loạn khi câu ngắn/dài.
+ * - Tự do kéo di chuyển trái/phải/lên/xuống bằng thanh tiêu đề và lưu cấu hình tự động.
  */
 class OverlaySubtitleController(
     context: Context,
@@ -62,7 +65,13 @@ class OverlaySubtitleController(
 
     private var fontSizeSp: Float = prefs.getFloat(KEY_FONT_SIZE, 17f).coerceIn(13f, 23f)
     private var opacityLevel: Int = prefs.getInt(KEY_OPACITY_LEVEL, 0).coerceIn(0, 2)
+    private var savedPosX: Int = prefs.getInt(KEY_POS_X, -1)
     private var savedPosY: Int = prefs.getInt(KEY_POS_Y, -1)
+    private var savedWidthPx: Int = prefs.getInt(KEY_WIDTH_PX, -1)
+    private var savedHeightPx: Int = prefs.getInt(KEY_HEIGHT_PX, -1)
+
+    private var currentWidthPx: Int = 0
+    private var currentCardHeightPx: Int = 0
 
     private var isShowing = false
     private var isCollapsed = false
@@ -83,6 +92,7 @@ class OverlaySubtitleController(
     private var params: WindowManager.LayoutParams? = null
     private lateinit var rootContainer: LinearLayout
     private lateinit var subtitleCard: LinearLayout
+    private lateinit var subtitleScrollView: ScrollView
     private lateinit var wordCard: LinearLayout
     private lateinit var miniPill: TextView
 
@@ -93,6 +103,8 @@ class OverlaySubtitleController(
     private lateinit var frozenHintView: TextView
     private lateinit var englishTextView: TextView
     private lateinit var vietnameseTextView: TextView
+    private lateinit var resizeHintView: TextView
+    private lateinit var resizeHandleView: TextView
 
     private lateinit var wordTitleView: TextView
     private lateinit var wordSpeakBtn: TextView
@@ -118,21 +130,32 @@ class OverlaySubtitleController(
 
             isCollapsed = false
             val (screenW, screenH) = screenSize()
-            val initialY = if (savedPosY >= 0) savedPosY else (screenH * 0.58f).roundToInt()
+            currentWidthPx = resolveWidth(screenW)
+            currentCardHeightPx = resolveHeight(screenH)
+
+            val defaultX = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
+            val defaultY = (screenH * 0.56f).roundToInt()
+            val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
+            val maxY = (screenH - currentCardHeightPx - dp(12)).coerceAtLeast(safeTopY())
+
+            val initialX = (if (savedPosX >= 0) savedPosX else defaultX).coerceIn(dp(4), maxX)
+            val initialY = (if (savedPosY >= 0) savedPosY else defaultY).coerceIn(safeTopY(), maxY)
+
             val lp = WindowManager.LayoutParams(
-                expandedWidth(screenW),
+                currentWidthPx,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                x = 0
-                y = initialY.coerceIn(safeTopY(), (screenH - dp(96)).coerceAtLeast(safeTopY()))
+                gravity = Gravity.TOP or Gravity.START
+                x = initialX
+                y = initialY
             }
 
             params = lp
+            applyCardDimensions()
             applyBackgroundAndTypography()
             wordCard.visibility = View.GONE
             subtitleCard.visibility = View.VISIBLE
@@ -161,13 +184,17 @@ class OverlaySubtitleController(
             val lp = params ?: return@runOnMain
             val (screenW, screenH) = screenSize()
             if (!isCollapsed) {
-                lp.width = expandedWidth(screenW)
-                lp.x = 0
-                lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                currentWidthPx = resolveWidth(screenW)
+                currentCardHeightPx = resolveHeight(screenH)
+                lp.width = currentWidthPx
+                applyCardDimensions()
+                lp.gravity = Gravity.TOP or Gravity.START
+                val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
+                lp.x = lp.x.coerceIn(dp(4), maxX)
             }
             lp.y = lp.y.coerceIn(safeTopY(), (screenH - dp(80)).coerceAtLeast(safeTopY()))
             safeUpdateLayout()
-            rootContainer.post { clampOverlayY() }
+            rootContainer.post { clampOverlayBounds() }
         }
     }
 
@@ -194,7 +221,6 @@ class OverlaySubtitleController(
                 else -> ""
             }
 
-            // Khi thẻ dịch từ đang mở thì không vẽ đè 2 câu tiếng Anh để tránh lệch từ đang chọn
             if (selectedToken == null) {
                 renderedPrevEnglish = state.previousLine?.english.orEmpty()
                 renderedStable = state.stableEnglish
@@ -215,7 +241,10 @@ class OverlaySubtitleController(
                     else -> Color.parseColor("#EEF2F7")
                 }
             )
-            rootContainer.post { clampOverlayY() }
+
+            if (!isFrozen) {
+                subtitleScrollView.post { subtitleScrollView.fullScroll(View.FOCUS_DOWN) }
+            }
         }
     }
 
@@ -347,14 +376,14 @@ class OverlaySubtitleController(
         wordCard.addView(wordMeaningView)
         wordCard.addView(wordActionRow)
 
-        // --- Hộp phụ đề chính ---
+        // --- Hộp phụ đề chính (có kích thước cố định tùy chỉnh & cuộn bên trong) ---
         subtitleCard = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(10), dp(6), dp(10), dp(10))
+            setPadding(dp(10), dp(6), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                dp(210)
             )
         }
 
@@ -371,7 +400,7 @@ class OverlaySubtitleController(
         val dragHandleArea = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(2), dp(6), dp(2))
+            setPadding(dp(2), dp(3), dp(4), dp(3))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -387,24 +416,23 @@ class OverlaySubtitleController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
 
         dragHandleArea.addView(statusDotView)
         dragHandleArea.addView(statusLabelView)
-        attachVerticalDrag(dragHandleArea)
+        attachFreeDrag(dragHandleArea)
 
         val fontDownBtn = makeHeaderButton("A-") {
             fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(13f)
             prefs.edit().putFloat(KEY_FONT_SIZE, fontSizeSp).apply()
             applyBackgroundAndTypography()
-            rootContainer.post { clampOverlayY() }
         }
 
         val fontUpBtn = makeHeaderButton("A+") {
             fontSizeSp = (fontSizeSp + 2f).coerceAtMost(23f)
             prefs.edit().putFloat(KEY_FONT_SIZE, fontSizeSp).apply()
             applyBackgroundAndTypography()
-            rootContainer.post { clampOverlayY() }
         }
 
         opacityBtn = makeHeaderButton(opacityLabel()) {
@@ -458,24 +486,83 @@ class OverlaySubtitleController(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        attachEnglishWordTapAndDrag(englishTextView)
+        attachEnglishWordTap(englishTextView)
 
         vietnameseTextView = TextView(appContext).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             setTextColor(Color.parseColor("#EEF2F7"))
             setLineSpacing(dpF(1f), 1.05f)
-            setPadding(dp(4), dp(2), dp(4), 0)
+            setPadding(dp(4), dp(2), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        attachVerticalDrag(vietnameseTextView)
+
+        val contentColumn = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(englishTextView)
+            addView(vietnameseTextView)
+        }
+
+        subtitleScrollView = ScrollView(appContext).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            addView(contentColumn)
+        }
+
+        // Thanh chân cửa sổ chứa tay cầm kéo chỉnh kích thước ⤡
+        val footerRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        resizeHintView = TextView(appContext).apply {
+            text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+            setTextColor(Color.parseColor("#7D8A9E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(4), dp(3), dp(6), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        attachFreeDrag(resizeHintView)
+
+        resizeHandleView = TextView(appContext).apply {
+            text = "⤡"
+            setTextColor(Color.parseColor("#FFE066"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(2), dp(6), dp(2))
+            background = roundedBox(Color.parseColor("#24FFE066"), 8f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        attachCornerResize(resizeHandleView)
+
+        footerRow.addView(resizeHintView)
+        footerRow.addView(resizeHandleView)
 
         subtitleCard.addView(headerRow)
         subtitleCard.addView(frozenHintView)
-        subtitleCard.addView(englishTextView)
-        subtitleCard.addView(vietnameseTextView)
+        subtitleCard.addView(subtitleScrollView)
+        subtitleCard.addView(footerRow)
 
         // --- Viên thuốc thu gọn ---
         miniPill = TextView(appContext).apply {
@@ -498,6 +585,35 @@ class OverlaySubtitleController(
 
         applyBackgroundAndTypography()
     }
+
+    private fun applyCardDimensions() {
+        val lpCard = subtitleCard.layoutParams as? LinearLayout.LayoutParams
+            ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, currentCardHeightPx)
+        lpCard.width = LinearLayout.LayoutParams.MATCH_PARENT
+        lpCard.height = currentCardHeightPx
+        subtitleCard.layoutParams = lpCard
+        subtitleCard.requestLayout()
+    }
+
+    private fun resolveWidth(screenW: Int): Int {
+        val minW = minWidthPx()
+        val maxW = maxWidthPx(screenW)
+        val defaultW = (screenW - dp(20)).coerceIn(minW, maxW)
+        return if (savedWidthPx > 0) savedWidthPx.coerceIn(minW, maxW) else defaultW
+    }
+
+    private fun resolveHeight(screenH: Int): Int {
+        val minH = minHeightPx()
+        val maxH = maxHeightPx(screenH)
+        val defaultH = (screenH * 0.28f).roundToInt().coerceIn(minH, maxH)
+        return if (savedHeightPx > 0) savedHeightPx.coerceIn(minH, maxH) else defaultH
+    }
+
+    private fun minWidthPx(): Int = dp(245)
+    private fun maxWidthPx(screenW: Int): Int = (screenW - dp(8)).coerceAtLeast(minWidthPx())
+    private fun minHeightPx(): Int = dp(130)
+    private fun maxHeightPx(screenH: Int): Int =
+        (screenH * 0.76f).roundToInt().coerceAtLeast(minHeightPx())
 
     private fun updateSaveButtonVisual(isSaved: Boolean, canSave: Boolean) {
         when {
@@ -530,13 +646,13 @@ class OverlaySubtitleController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(3), dp(6), dp(3))
+            setPadding(dp(5), dp(3), dp(5), dp(3))
             background = roundedBox(Color.parseColor("#2AFFFFFF"), 6f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(4)
+                marginStart = dp(3)
             }
             setOnClickListener { onClick() }
         }
@@ -744,13 +860,13 @@ class OverlaySubtitleController(
                             "Chưa có bản dịch (kiểm tra gói dịch Anh–Việt trong app SubTap)."
                         updateSaveButtonVisual(isSaved = false, canSave = false)
                     }
-                    rootContainer.post { clampOverlayY() }
+                    rootContainer.post { clampOverlayBounds() }
                 }
             }
         }
 
         wordCard.visibility = View.VISIBLE
-        rootContainer.post { clampOverlayY() }
+        rootContainer.post { clampOverlayBounds() }
     }
 
     private fun dismissWordCard(notifyEnd: Boolean) {
@@ -774,6 +890,7 @@ class OverlaySubtitleController(
 
         val (_, screenH) = screenSize()
         lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
         lp.gravity = Gravity.TOP or Gravity.END
         lp.x = dp(10)
         lp.y = lp.y.coerceIn(safeTopY(), (screenH - dp(60)).coerceAtLeast(safeTopY()))
@@ -787,36 +904,51 @@ class OverlaySubtitleController(
         subtitleCard.visibility = View.VISIBLE
 
         val (screenW, screenH) = screenSize()
-        lp.width = expandedWidth(screenW)
-        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        lp.x = 0
+        currentWidthPx = resolveWidth(screenW)
+        currentCardHeightPx = resolveHeight(screenH)
+        applyCardDimensions()
+
+        val maxX = (screenW - currentWidthPx - dp(4)).coerceAtLeast(dp(4))
+        val defaultX = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
+        lp.width = currentWidthPx
+        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = (if (savedPosX >= 0) savedPosX else defaultX).coerceIn(dp(4), maxX)
         lp.y = (if (savedPosY >= 0) savedPosY else lp.y)
-            .coerceIn(safeTopY(), (screenH - dp(96)).coerceAtLeast(safeTopY()))
+            .coerceIn(safeTopY(), (screenH - currentCardHeightPx - dp(12)).coerceAtLeast(safeTopY()))
         safeUpdateLayout()
         renderSubtitle(currentState)
-        rootContainer.post { clampOverlayY() }
+        rootContainer.post { clampOverlayBounds() }
     }
 
+    /** Kéo di chuyển cửa sổ tự do cả 2 chiều X và Y. */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachVerticalDrag(view: View) {
+    private fun attachFreeDrag(view: View) {
+        var downRawX = 0f
         var downRawY = 0f
+        var startX = 0
         var startY = 0
         var moved = false
         view.setOnTouchListener { _, event ->
             val lp = params ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
                     downRawY = event.rawY
+                    startX = lp.x
                     startY = lp.y
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).roundToInt()
                     val dy = (event.rawY - downRawY).roundToInt()
-                    if (abs(dy) > touchSlop) moved = true
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) moved = true
                     if (moved) {
-                        val (_, screenH) = screenSize()
+                        val (screenW, screenH) = screenSize()
+                        val maxX = (screenW - lp.width - dp(4)).coerceAtLeast(dp(4))
                         val maxY = (screenH - rootContainer.height - dp(8)).coerceAtLeast(safeTopY())
+                        lp.x = (startX + dx).coerceIn(dp(4), maxX)
                         lp.y = (startY + dy).coerceIn(safeTopY(), maxY)
                         safeUpdateLayout()
                     }
@@ -824,10 +956,109 @@ class OverlaySubtitleController(
                 }
                 MotionEvent.ACTION_UP -> {
                     if (moved) {
+                        savedPosX = lp.x
                         savedPosY = lp.y
-                        prefs.edit().putInt(KEY_POS_Y, savedPosY).apply()
+                        prefs.edit()
+                            .putInt(KEY_POS_X, savedPosX)
+                            .putInt(KEY_POS_Y, savedPosY)
+                            .apply()
                     }
                     true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** Kéo góc ⤡ để chỉnh tự do chiều rộng & chiều cao; chạm đúp để đặt lại kích thước mặc định. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachCornerResize(view: View) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startW = 0
+        var startH = 0
+        var moved = false
+        var lastTapTimeMs = 0L
+
+        view.setOnTouchListener { _, event ->
+            val lp = params ?: return@setOnTouchListener false
+            val (screenW, screenH) = screenSize()
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startW = currentWidthPx
+                    startH = currentCardHeightPx
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).roundToInt()
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (abs(dx) > touchSlop / 2 || abs(dy) > touchSlop / 2) moved = true
+                    if (moved) {
+                        val newW = (startW + dx).coerceIn(minWidthPx(), maxWidthPx(screenW))
+                        val newH = (startH + dy).coerceIn(minHeightPx(), maxHeightPx(screenH))
+                        currentWidthPx = newW
+                        currentCardHeightPx = newH
+
+                        lp.width = newW
+                        val maxX = (screenW - newW - dp(4)).coerceAtLeast(dp(4))
+                        lp.x = lp.x.coerceIn(dp(4), maxX)
+                        val maxY = (screenH - newH - dp(12)).coerceAtLeast(safeTopY())
+                        lp.y = lp.y.coerceIn(safeTopY(), maxY)
+
+                        applyCardDimensions()
+                        safeUpdateLayout()
+
+                        val pctH = ((newH * 100f) / screenH.coerceAtLeast(1)).roundToInt()
+                        resizeHintView.text = "Cỡ: ${pxToDp(newW)} × ${pxToDp(newH)} ($pctH% cao)"
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    resizeHintView.text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+                    if (moved) {
+                        savedWidthPx = currentWidthPx
+                        savedHeightPx = currentCardHeightPx
+                        savedPosX = lp.x
+                        savedPosY = lp.y
+                        prefs.edit()
+                            .putInt(KEY_WIDTH_PX, savedWidthPx)
+                            .putInt(KEY_HEIGHT_PX, savedHeightPx)
+                            .putInt(KEY_POS_X, savedPosX)
+                            .putInt(KEY_POS_Y, savedPosY)
+                            .apply()
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapTimeMs <= 360L) {
+                            lastTapTimeMs = 0L
+                            savedWidthPx = -1
+                            savedHeightPx = -1
+                            savedPosX = -1
+                            prefs.edit()
+                                .remove(KEY_WIDTH_PX)
+                                .remove(KEY_HEIGHT_PX)
+                                .remove(KEY_POS_X)
+                                .apply()
+                            currentWidthPx = resolveWidth(screenW)
+                            currentCardHeightPx = resolveHeight(screenH)
+                            lp.width = currentWidthPx
+                            lp.x = ((screenW - currentWidthPx) / 2).coerceAtLeast(dp(4))
+                            applyCardDimensions()
+                            safeUpdateLayout()
+                            rootContainer.post { clampOverlayBounds() }
+                            Toast.makeText(appContext, "Đã đặt lại kích thước mặc định", Toast.LENGTH_SHORT).show()
+                        } else {
+                            lastTapTimeMs = now
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    resizeHintView.text = "Kéo ⤡ đổi cỡ • đúp để đặt lại"
+                    false
                 }
                 else -> false
             }
@@ -870,39 +1101,30 @@ class OverlaySubtitleController(
         }
     }
 
+    /** Cho phép chạm từ để tra nghĩa mà vẫn để ScrollView cuộn mượt khi kéo dọc. */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachEnglishWordTapAndDrag(tv: TextView) {
+    private fun attachEnglishWordTap(tv: TextView) {
         var downRawX = 0f
         var downRawY = 0f
-        var startY = 0
         var moved = false
         tv.setOnTouchListener { _, event ->
-            val lp = params ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
                     downRawY = event.rawY
-                    startY = lp.y
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (abs(dy) > touchSlop || abs(dx) > touchSlop) moved = true
-                    if (moved) {
-                        val (_, screenH) = screenSize()
-                        val maxY = (screenH - rootContainer.height - dp(8)).coerceAtLeast(safeTopY())
-                        lp.y = (startY + dy.roundToInt()).coerceIn(safeTopY(), maxY)
-                        safeUpdateLayout()
+                    if (abs(event.rawX - downRawX) > touchSlop ||
+                        abs(event.rawY - downRawY) > touchSlop
+                    ) {
+                        moved = true
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (moved) {
-                        savedPosY = lp.y
-                        prefs.edit().putInt(KEY_POS_Y, savedPosY).apply()
-                    } else {
+                    if (!moved) {
                         val tapped = findTappedWord(tv, event.x, event.y)
                         if (tapped != null) {
                             handleWordTapped(tapped)
@@ -910,6 +1132,7 @@ class OverlaySubtitleController(
                     }
                     true
                 }
+                MotionEvent.ACTION_CANCEL -> false
                 else -> false
             }
         }
@@ -929,16 +1152,19 @@ class OverlaySubtitleController(
             ?: wordSpans.firstOrNull { offset == it.end }
     }
 
-    private fun clampOverlayY() {
-        if (!isShowing) return
+    private fun clampOverlayBounds() {
+        if (!isShowing || isCollapsed) return
         val lp = params ?: return
-        val (_, screenH) = screenSize()
+        val (screenW, screenH) = screenSize()
         val height = rootContainer.height
         if (height <= 0) return
-        val maxY = (screenH - height - dp(12)).coerceAtLeast(safeTopY())
-        val clamped = lp.y.coerceIn(safeTopY(), maxY)
-        if (clamped != lp.y) {
-            lp.y = clamped
+        val maxX = (screenW - lp.width - dp(4)).coerceAtLeast(dp(4))
+        val maxY = (screenH - height - dp(10)).coerceAtLeast(safeTopY())
+        val clampedX = lp.x.coerceIn(dp(4), maxX)
+        val clampedY = lp.y.coerceIn(safeTopY(), maxY)
+        if (clampedX != lp.x || clampedY != lp.y) {
+            lp.x = clampedX
+            lp.y = clampedY
             safeUpdateLayout()
         }
     }
@@ -958,9 +1184,6 @@ class OverlaySubtitleController(
             dm.widthPixels to dm.heightPixels
         }
     }
-
-    private fun expandedWidth(screenW: Int): Int =
-        (screenW - dp(20)).coerceAtLeast(dp(260))
 
     private fun safeTopY(): Int {
         val resId = appContext.resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -989,6 +1212,9 @@ class OverlaySubtitleController(
     private fun dpF(value: Float): Float =
         value * appContext.resources.displayMetrics.density
 
+    private fun pxToDp(px: Int): Int =
+        (px / appContext.resources.displayMetrics.density).roundToInt()
+
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
@@ -1001,6 +1227,9 @@ class OverlaySubtitleController(
         private const val PREFS_NAME = "subtap_overlay_prefs"
         private const val KEY_FONT_SIZE = "font_size_sp"
         private const val KEY_OPACITY_LEVEL = "opacity_level"
+        private const val KEY_POS_X = "pos_x"
         private const val KEY_POS_Y = "pos_y"
+        private const val KEY_WIDTH_PX = "width_px"
+        private const val KEY_HEIGHT_PX = "height_px"
     }
 }
